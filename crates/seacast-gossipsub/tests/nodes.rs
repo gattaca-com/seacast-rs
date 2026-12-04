@@ -231,7 +231,7 @@ impl Host {
             self.node.on_leave(from, PAYLOAD);
         }
 
-        let route_hops = self.catalog.params.route_hops;
+        let route_hops = self.catalog.params.pull.route_hops;
         let seen = &mut self.seen;
         let (node, env, catalog) = (&mut self.node, &mut self.env, &mut self.catalog);
         let (rng, store) = (&mut self.rng, &mut self.store);

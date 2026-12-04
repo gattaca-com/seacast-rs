@@ -30,13 +30,16 @@ struct Env {
     writing: Vec<PeerId>,
     /// Peers woken by `RuntimeEnv::wake_writer`.
     woken: Vec<PeerId>,
+    /// Scheduled timers with their target timestamps.
+    scheduled: Vec<(Timestamp, TimerEvent)>,
 }
 
 impl RuntimeEnv<Vec<u8>> for Env {
     fn now(&self) -> Timestamp {
         self.now
     }
-    fn schedule_after(&mut self, _delay: f64, event: TimerEvent) {
+    fn schedule_after(&mut self, delay: f64, event: TimerEvent) {
+        self.scheduled.push((self.now + delay, event));
         match event {
             TimerEvent::RetryOffer(_) => self.retries += 1,
             TimerEvent::AskParked(_) => self.parked_retries += 1,
@@ -334,6 +337,7 @@ impl World {
                 penalties: 0,
                 writing: Vec::new(),
                 woken: Vec::new(),
+                scheduled: Vec::new(),
             },
             catalog,
             rng: SplitMix64::new(7),
@@ -393,7 +397,7 @@ fn chunk_rpc(chunk: Chunk) -> Rpc<Vec<u8>> {
 fn a_peer_cannot_overflow_the_tables() {
     let mut world = World::new(Catalog::new(400, 400), 1, InterestKind::Declared);
     let limit = world.node.config.max_pending_groups;
-    let per_link = world.catalog.params.max_relations;
+    let per_link = world.catalog.params.relations.max_relations;
 
     // Grafts in both directions for every family, and for colours the type does not
     // have.
@@ -466,10 +470,10 @@ fn a_group_expires_and_leaves_a_tombstone() {
     let _ = rpc.haves.push(Have::holding(g, Bitmap::singleton(3), false, false));
     world.rpc(2, rpc);
     assert_eq!(world.node.group_state(&g), Some(GroupState::Collecting));
-    assert!(!world.node.offers.is_empty() && !world.node.seen_ids.is_empty());
+    assert!(!world.node.pull.offers.is_empty() && !world.node.seen_ids.is_empty());
 
     // Short of the lifetime: still there.
-    world.env.now += world.catalog.params.group_ttl - 1.0;
+    world.env.now += world.catalog.params.retention.group_ttl - 1.0;
     world.heartbeat();
     assert_eq!(world.node.group_state(&g), Some(GroupState::Collecting));
 
@@ -479,8 +483,10 @@ fn a_group_expires_and_leaves_a_tombstone() {
     assert_eq!(world.node.group_state(&g), None);
     let node = &world.node;
     assert!(node.chunks.is_empty() && node.known_id.is_empty() && node.groups.is_empty());
-    assert!(node.offers.is_empty() && node.pairs.is_empty() && node.tried.is_empty());
-    assert!(node.asked_at.is_empty() && node.promises.is_empty() && node.seen_ids.is_empty());
+    assert!(node.pull.offers.is_empty() && node.pairs.is_empty() && node.pull.tried.is_empty());
+    assert!(
+        node.pull.asked_at.is_empty() && node.pull.promises.is_empty() && node.seen_ids.is_empty()
+    );
     assert!(node.holders.is_empty());
     assert!(node.slots.iter().all(|slot| slot.listed_count == 0));
 
@@ -491,11 +497,11 @@ fn a_group_expires_and_leaves_a_tombstone() {
     world.rpc(2, rpc);
     assert!(
         world.node.chunks.is_empty() &&
-            world.node.offers.is_empty() &&
+            world.node.pull.offers.is_empty() &&
             world.node.groups.is_empty()
     );
 
-    world.env.now += world.catalog.params.tombstone_ttl + 1.0;
+    world.env.now += world.catalog.params.retention.tombstone_ttl + 1.0;
     world.heartbeat();
     assert!(!world.node.expired(&g) && world.node.tombstones.is_empty());
 }
@@ -521,7 +527,7 @@ fn the_domain_ends_a_group_and_its_deferred_chunks() {
     assert_eq!((world.node.pending.len(), world.node.pending_ids.len()), (1, 1));
     assert!(world.node.expired(&held) && world.node.expired(&waiting));
 
-    world.env.now += world.catalog.params.group_ttl + 1.0;
+    world.env.now += world.catalog.params.retention.group_ttl + 1.0;
     world.heartbeat();
     assert!(world.node.pending.is_empty() && world.node.pending_ids.is_empty());
 }
@@ -534,8 +540,8 @@ fn a_deadline_ends_a_group_and_bounds_its_tombstone() {
     let mut catalog = Catalog::new(8, 8);
     catalog.installed = Some([9; 32]);
     let mut world = World::new(catalog, 1, InterestKind::All);
-    let ttl = world.catalog.params.group_ttl;
-    assert!(world.catalog.params.tombstone_ttl <= ttl);
+    let ttl = world.catalog.params.retention.group_ttl;
+    assert!(world.catalog.params.retention.tombstone_ttl <= ttl);
     world.catalog.deadline = Some(world.env.now + 4.0 * ttl);
     let (ended, waiting) = (group(1), group(2));
     world.rpc(1, chunk_rpc(chunk(ended, 0, [9; 32])));
@@ -583,7 +589,7 @@ fn every_ask_of_an_offer_is_sent() {
         let _ = rpc.haves.push(Have::offer(group(tag), Bitmap::all_bits(300)));
     }
     world.rpc(1, rpc);
-    let asked: usize = world.node.asked_at.len();
+    let asked: usize = world.node.pull.asked_at.len();
     assert_eq!(asked, 900);
     let mut sent = 0;
     for entry in world.drain(1) {
@@ -594,7 +600,7 @@ fn every_ask_of_an_offer_is_sent() {
     }
     assert_eq!(sent, asked);
     // A promise runs for each of them from the write.
-    assert_eq!(world.node.promises.len(), asked);
+    assert_eq!(world.node.pull.promises.len(), asked);
 }
 
 /// Offers owed in more groups than one entry carries all leave, over as many
@@ -891,7 +897,7 @@ fn offers_over_the_limits_arm_no_timer() {
         offer(&mut world, tag);
         tag += 1;
     }
-    let (retries, asked) = (world.env.retries, world.node.asked_at.len());
+    let (retries, asked) = (world.env.retries, world.node.pull.asked_at.len());
     assert_eq!(retries, asked);
     for _ in 0..4 {
         offer(&mut world, tag);
@@ -901,7 +907,7 @@ fn offers_over_the_limits_arm_no_timer() {
     for again in 0..tag {
         offer(&mut world, again);
     }
-    assert_eq!((world.env.retries, world.node.asked_at.len()), (retries, asked));
+    assert_eq!((world.env.retries, world.node.pull.asked_at.len()), (retries, asked));
 
     world.drain(1);
     world.env.now += 0.7;
@@ -921,7 +927,7 @@ fn an_unrecorded_ask_is_not_made() {
         let mut rpc = Rpc::default();
         let _ = rpc.haves.push(Have::offer(group(1), Bitmap::all_bits(300)));
         world.rpc(1, rpc);
-        assert_eq!(world.node.asked_at.len(), 16);
+        assert_eq!(world.node.pull.asked_at.len(), 16);
         assert!(world.env.retries <= 16 * (round + 1));
         world.env.now += 1.0;
     }
@@ -940,8 +946,8 @@ fn the_asks_of_one_peer_are_bounded() {
         world.rpc(peer, rpc);
     };
     offer(&mut world, 1);
-    assert_eq!(world.node.tried.count_of(1), per_peer);
-    assert_eq!(world.node.asked_at.len(), per_peer);
+    assert_eq!(world.node.pull.tried.count_of(1), per_peer);
+    assert_eq!(world.node.pull.asked_at.len(), per_peer);
     let sent: usize = world
         .drain(1)
         .iter()
@@ -949,22 +955,22 @@ fn the_asks_of_one_peer_are_bounded() {
         .map(|w| w.bits.popcount() as usize)
         .sum();
     assert_eq!(sent, per_peer);
-    assert_eq!(world.node.promises.count_of(1), per_peer);
+    assert_eq!(world.node.pull.promises.count_of(1), per_peer);
 
     // The heartbeat takes the group up again and finds the peer still full.
     world.env.now += 0.7;
     world.heartbeat();
-    assert_eq!(world.node.tried.count_of(1), per_peer);
+    assert_eq!(world.node.pull.tried.count_of(1), per_peer);
 
     world.env.now += 0.7;
     offer(&mut world, 2);
-    assert_eq!(world.node.tried.count_of(2), per_peer);
-    assert_eq!(world.node.tried.len(), 2 * per_peer);
+    assert_eq!(world.node.pull.tried.count_of(2), per_peer);
+    assert_eq!(world.node.pull.tried.len(), 2 * per_peer);
 
     world.node.disconnect_peer(1, &mut world.env, &mut world.store);
-    assert_eq!(world.node.tried.count_of(1), 0);
-    assert_eq!(world.node.promises.count_of(1), 0);
-    assert_eq!(world.node.tried.len(), per_peer);
+    assert_eq!(world.node.pull.tried.count_of(1), 0);
+    assert_eq!(world.node.pull.promises.count_of(1), 0);
+    assert_eq!(world.node.pull.tried.len(), per_peer);
 }
 
 /// A group that completes is asked for no more: the peer asked for its chunks
@@ -987,14 +993,15 @@ fn a_complete_group_frees_its_ask_places() {
     offer(&mut world, other, Bitmap::singleton(0));
     offer(&mut world, g, Bitmap::singleton(100));
     offer(&mut world, g, Bitmap::all_bits(8));
-    assert_eq!(world.node.tried.count_of(1), 6);
-    let unasked: Vec<u32> =
-        (0..8).filter(|&i| world.node.tried.get(Ask { group: g, index: i }, 1).is_none()).collect();
+    assert_eq!(world.node.pull.tried.count_of(1), 6);
+    let unasked: Vec<u32> = (0..8)
+        .filter(|&i| world.node.pull.tried.get(Ask { group: g, index: i }, 1).is_none())
+        .collect();
     for i in unasked {
         world.rpc(2, chunk_rpc(chunk(g, i, [0; 32])));
     }
-    assert_eq!(world.node.tried.count_of(1), 1);
-    assert!(world.node.tried.get(Ask { group: other, index: 0 }, 1).is_some());
+    assert_eq!(world.node.pull.tried.count_of(1), 1);
+    assert!(world.node.pull.tried.get(Ask { group: other, index: 0 }, 1).is_some());
 }
 
 /// A retry asks an announcer with room, not one at its `max_asks_per_peer`
@@ -1025,7 +1032,7 @@ fn a_retry_passes_over_an_announcer_at_its_bound() {
     assert!(asked(&mut world, 1, Ask { group: group(1), index: 0 }));
 
     // Both offer a chunk of a new group before asking starts, peer 1 first.
-    world.catalog.params.start_delay = 1.0;
+    world.catalog.params.pull.start_delay = 1.0;
     let ask = Ask { group: group(2), index: 0 };
     offer(&mut world, 1, ask.group);
     offer(&mut world, 2, ask.group);
@@ -1093,15 +1100,15 @@ fn a_group_held_again_takes_no_other_groups_turn() {
         offer(&mut world, 2, group(2));
         offer(&mut world, 1, blocked);
         offer(&mut world, 2, free);
-        assert_eq!(world.node.tried.len(), 2);
+        assert_eq!(world.node.pull.tried.len(), 2);
         // Peer 2's chunk comes, and its place frees; peer 1 stays at its bound.
         world.rpc(2, chunk_rpc(chunk(group(2), 0, [0; 32])));
         world.heartbeat();
-        assert!(world.node.tried.get(Ask { group: free, index: 0 }, 2).is_some());
+        assert!(world.node.pull.tried.get(Ask { group: free, index: 0 }, 2).is_some());
         // Once peer 1's place frees too, the group held again is asked for.
         world.rpc(1, chunk_rpc(chunk(group(1), 0, [0; 32])));
         world.heartbeat();
-        assert!(world.node.tried.get(Ask { group: blocked, index: 0 }, 1).is_some());
+        assert!(world.node.pull.tried.get(Ask { group: blocked, index: 0 }, 1).is_some());
     }
 }
 
@@ -1116,8 +1123,8 @@ fn the_ask_records_of_the_node_are_bounded() {
         let _ = rpc.haves.push(Have::offer(group(peer as u32), Bitmap::all_bits(300)));
         world.rpc(peer, rpc);
     }
-    assert_eq!(world.node.tried.len(), 16);
-    assert_eq!(world.node.asked_at.len(), 16);
+    assert_eq!(world.node.pull.tried.len(), 16);
+    assert_eq!(world.node.pull.asked_at.len(), 16);
     assert_eq!(world.env.retries, 16);
 }
 
@@ -1133,7 +1140,7 @@ fn an_offer_past_the_index_count_is_refused() {
     let _ = rpc.haves.push(Have::offer(g, Bitmap::all_bits(300)));
     world.rpc(1, rpc);
     assert_eq!(world.env.penalties, penalties + 1);
-    assert!(world.node.asked_at.is_empty() && world.node.pairs.is_empty());
+    assert!(world.node.pull.asked_at.is_empty() && world.node.pairs.is_empty());
     assert_eq!(world.env.retries, 0);
 }
 
@@ -1168,10 +1175,10 @@ fn an_ask_outside_offer_and_interest_is_refused() {
     };
     ask(&mut world, 2);
     assert_eq!(world.env.penalties, 0);
-    assert!(world.node.standing.contains_key(&(g, 2)));
+    assert!(world.node.pull.standing.contains_key(&(g, 2)));
     ask(&mut world, 6);
     assert_eq!(world.env.penalties, 0);
-    assert!(!world.node.standing.contains_key(&(g, 6)));
+    assert!(!world.node.pull.standing.contains_key(&(g, 6)));
 }
 
 /// A holding that repeats a bit frees the room of a copy written to its sender
@@ -1214,17 +1221,17 @@ fn a_want_place_ends_at_its_lifetime() {
         }
     };
     ask(&mut world, 0);
-    assert_eq!(world.node.standing.len(), places as usize);
-    assert_eq!(world.node.standing.count(&(group(0), 2)), peers as usize);
+    assert_eq!(world.node.pull.standing.len(), places as usize);
+    assert_eq!(world.node.pull.standing.count(&(group(0), 2)), peers as usize);
     // Named again before the lifetime ends: the places are not renewed.
-    world.env.now += world.catalog.params.group_ttl / 2.0;
+    world.env.now += world.catalog.params.retention.group_ttl / 2.0;
     ask(&mut world, 0);
-    world.env.now = 1.0 + world.catalog.params.group_ttl + 0.5;
+    world.env.now = 1.0 + world.catalog.params.retention.group_ttl + 0.5;
     world.heartbeat();
-    assert!(world.node.standing.is_empty());
+    assert!(world.node.pull.standing.is_empty());
     // The places are free again.
     ask(&mut world, 1000);
-    assert_eq!(world.node.standing.len(), places as usize);
+    assert_eq!(world.node.pull.standing.len(), places as usize);
 }
 
 /// A backoff that has run out holds no place under `MAX_RELATIONS`, before
@@ -1232,7 +1239,7 @@ fn a_want_place_ends_at_its_lifetime() {
 #[test]
 fn a_backoff_run_out_holds_no_relation_place() {
     let mut catalog = Catalog::new(8, 4);
-    catalog.params.max_relations = 1;
+    catalog.params.relations.max_relations = 1;
     let mut world = World::new(catalog, 1, InterestKind::All);
     let graft = |world: &mut World, family: u16| {
         let mut rpc = Rpc::default();
@@ -1259,7 +1266,7 @@ fn a_backoff_run_out_holds_no_relation_place() {
     // The backoff holds the link's one place.
     graft(&mut world, 1);
     assert!(!world.node.push_in.contains(&(1, TYPE, 1, 0)));
-    world.env.now += world.catalog.params.prune_backoff + 1.0;
+    world.env.now += world.catalog.params.relations.prune_backoff + 1.0;
     graft(&mut world, 1);
     assert!(world.node.push_in.contains(&(1, TYPE, 1, 0)));
 }
@@ -1448,7 +1455,10 @@ fn a_probe_of_a_claim_is_answered_once() {
 /// heartbeat.
 #[test]
 fn asks_are_served_within_the_heartbeat_budget() {
-    let params = TypeParams { max_served_per_heartbeat: 4, ..TypeParams::default() };
+    let params = TypeParams {
+        pull: seacast_core::PullParams { max_served_per_heartbeat: 4, ..Default::default() },
+        ..TypeParams::default()
+    };
     let mut world = World::new(Catalog::of(16, 16, params), 2, InterestKind::All);
     let g = group(1);
     for index in 0..8 {
@@ -1527,12 +1537,12 @@ fn a_group_of_a_type_not_joined_is_ignored() {
     let mut rpc = Rpc::default();
     let _ = rpc.haves.push(Have::offer(other, Bitmap::all_bits(8)));
     world.rpc(1, rpc);
-    assert!(world.node.groups.get(&other).is_none() && world.node.asked_at.is_empty());
+    assert!(world.node.groups.get(&other).is_none() && world.node.pull.asked_at.is_empty());
 
     let mut rpc = Rpc::default();
     let _ = rpc.haves.push(Have::offer(group(1), Bitmap::all_bits(8)));
     world.rpc(1, rpc);
-    assert_eq!(world.node.asked_at.len(), 8);
+    assert_eq!(world.node.pull.asked_at.len(), 8);
 }
 
 /// A symmetric type keeps one relation both ways: grafted and answered as one,
@@ -1552,7 +1562,7 @@ fn a_symmetric_relation_is_one_both_ways() {
     };
     let relation = (1, TYPE, 0, 0);
     let mut catalog = Catalog::new(8, 8);
-    catalog.params.symmetric = true;
+    catalog.params.relations.symmetric = true;
     let mut world = World::new(catalog, 2, InterestKind::All);
     world.heartbeat();
     let ours = grafts(&mut world, 1);
@@ -1589,9 +1599,9 @@ fn a_symmetric_relation_is_one_both_ways() {
     assert!(world.node.push_out.contains(&relation));
 
     // At the cap the relation is pruned down to the target.
-    world.catalog.params.f_lo = 1;
-    world.catalog.params.f_hi = 2;
-    world.catalog.params.d_out = 1;
+    world.catalog.params.relations.f_lo = 1;
+    world.catalog.params.relations.f_hi = 2;
+    world.catalog.params.relations.d_out = 1;
     world.heartbeat();
     assert_eq!((world.node.push_in.len(), world.node.push_out.len()), (1, 1));
     let pruned: usize =
@@ -1619,9 +1629,9 @@ fn links_count_where_interest_holds_the_family() {
         short
     };
     // The relation floor: `F_LO` links, two held.
-    let f_lo = world.catalog.params.f_lo;
+    let f_lo = world.catalog.params.relations.f_lo;
     assert_eq!(deficits(&world), vec![(0, f_lo - 2)]);
-    world.catalog.params.f_lo = 2;
+    world.catalog.params.relations.f_lo = 2;
     assert!(deficits(&world).is_empty());
 
     // A floor of the policy's: every covering link counts.
@@ -1666,7 +1676,7 @@ fn a_sampler_asks_one_peer_for_each_sample() {
         bits.set(i);
     }
     world.node.sample(g, bits, &mut world.env, &world.catalog, &mut world.rng);
-    let hops = world.catalog.params.route_hops;
+    let hops = world.catalog.params.pull.route_hops;
     let (direct_1, direct_2) = (wants(&mut world, 1), wants(&mut world, 2));
     let (via, high) = (wants(&mut world, 3), wants(&mut world, 4));
     for w in [&direct_1, &direct_2] {
@@ -1707,7 +1717,7 @@ fn a_sampler_asks_one_peer_for_each_sample() {
     for peer in 1..=4 {
         assert!(wants(&mut world, peer).is_empty());
     }
-    world.env.now += world.catalog.params.group_ttl + 1.0;
+    world.env.now += world.catalog.params.retention.group_ttl + 1.0;
     world.heartbeat();
     assert!(world.node.sampled_from.is_empty());
 }
@@ -1737,13 +1747,13 @@ fn a_routed_request_is_passed_on_within_the_limit() {
     let passed = ask(&mut world, 3, 1);
     assert!(passed.len() == 1 && passed[0].standing && passed[0].hops == 0);
     assert!(passed[0].bits == Bitmap::singleton(3));
-    assert_eq!(world.node.forwarded.get(&(world.catalog.node_id(1), TYPE)), Some(&1));
+    assert_eq!(world.node.pull.forwarded.get(&(world.catalog.node_id(1), TYPE)), Some(&1));
     // A routed ask outside our interest adds no bit to the DECLARED peer's want_p.
     assert!(world.node.pairs.want_p(&(1, g)).is_none());
     // At the limit: not passed on, not kept standing outside our interest, no
     // penalty.
     assert!(ask(&mut world, 4, 1).is_empty());
-    assert!(!world.node.standing.contains_key(&(g, 4)));
+    assert!(!world.node.pull.standing.contains_key(&(g, 4)));
     assert_eq!(world.env.penalties, 0);
     world.node.reset_period();
     assert_eq!(ask(&mut world, 5, 1).len(), 1);
@@ -1759,7 +1769,7 @@ fn a_routed_request_is_passed_on_within_the_limit() {
     assert_eq!(world.env.penalties, 0);
     // The count outlives the connection: connecting again does not reset it.
     world.node.disconnect_peer(1, &mut world.env, &mut world.store);
-    assert_eq!(world.node.forwarded.get(&(world.catalog.node_id(1), TYPE)), Some(&1));
+    assert_eq!(world.node.pull.forwarded.get(&(world.catalog.node_id(1), TYPE)), Some(&1));
     // The node's next connection, under another peer id, is still at the limit.
     let again = 1 + NODES;
     world.node.connect_peer(again, true, &mut world.env, &world.catalog);
@@ -1790,7 +1800,8 @@ fn a_tie_on_a_group_never_told_of_expires() {
     world.rpc(1, chunk_rpc(chunk(g, 0, [5; 32])));
     assert!(world.node.tied_to_root(1, Ask { group: g, index: 0 }));
     assert!(world.node.groups.get(&g).is_none());
-    let heartbeats = (world.catalog.params.group_ttl / world.catalog.params.heartbeat) as usize + 2;
+    let heartbeats =
+        (world.catalog.params.retention.group_ttl / world.catalog.params.heartbeat) as usize + 2;
     for _ in 0..heartbeats {
         world.env.now += world.catalog.params.heartbeat;
         world.heartbeat();
@@ -1807,12 +1818,12 @@ fn a_park_outlives_its_connection() {
     let mut config = NodeConfig::default();
     config.capacities.max_kept_parks = 2;
     let mut world = World::with_config(config, Catalog::new(8, 8), 2, InterestKind::All);
-    let until = world.env.now + world.catalog.params.park_ttl;
+    let until = world.env.now + world.catalog.params.pull.park_ttl;
     for tag in 1..=3 {
         world.node.pairs.set_park((1, group(tag)), until);
     }
     world.node.disconnect_peer(1, &mut world.env, &mut world.store);
-    assert_eq!(world.node.kept_parks.len(), 2);
+    assert_eq!(world.node.pull.kept_parks.len(), 2);
 
     // The node's next connection has another peer id.
     let again = 1 + NODES;
@@ -1820,17 +1831,17 @@ fn a_park_outlives_its_connection() {
     let now = world.env.now;
     let parked = (1..=3).filter(|&tag| world.node.parked(again, &group(tag), now)).count();
     assert_eq!(parked, 2);
-    assert!(world.node.kept_parks.is_empty());
+    assert!(world.node.pull.kept_parks.is_empty());
     // Another node's connection takes none of them.
     assert!((1..=3).all(|tag| !world.node.parked(2, &group(tag), now)));
 
     // Past its end a kept park does not return.
     world.node.disconnect_peer(again, &mut world.env, &mut world.store);
-    assert_eq!(world.node.kept_parks.len(), 2);
+    assert_eq!(world.node.pull.kept_parks.len(), 2);
     world.env.now = until;
     world.node.connect_peer(1, true, &mut world.env, &world.catalog);
     assert!((1..=3).all(|tag| !world.node.parked(1, &group(tag), until)));
-    assert!(world.node.kept_parks.is_empty());
+    assert!(world.node.pull.kept_parks.is_empty());
 }
 
 /// A connection's record is reset when it closes: the next connection with its
@@ -2193,21 +2204,21 @@ fn sets_of_peers_are_not_cut_at_a_length() {
     assert_eq!(world.node.count(seacast_core::PeerSet::Standing(g, 1)), peers as usize - 1);
     world.rpc(1, chunk_rpc(chunk(g, 1, [0; 32])));
     assert_eq!(got(&mut world, 1).0, peers as usize - 1);
-    assert!(world.node.standing.is_empty());
+    assert!(world.node.pull.standing.is_empty());
 
     // No relation: the gossip of a heartbeat goes to its share of all the peers.
     let mut world = World::with_config(config, Catalog::new(8, 8), peers, InterestKind::All);
     world.rpc(1, chunk_rpc(chunk(g, 0, [0; 32])));
     got(&mut world, 0);
     world.heartbeat();
-    let share = (world.catalog.params.gossip_factor * peers as f64) as usize;
+    let share = (world.catalog.params.availability.gossip_factor * peers as f64) as usize;
     let (_, offers) = got(&mut world, 0);
     assert!(offers + 1 >= share && offers <= share, "{offers} of {share}");
 }
 
 /// A node that follows its links' speeds.
 fn adaptive(mut catalog: Catalog, peers: u64) -> World {
-    catalog.params.link_adaptive = true;
+    catalog.params.set_link_adaptive(true);
     World::new(catalog, peers, InterestKind::All)
 }
 
@@ -2216,8 +2227,9 @@ fn adaptive(mut catalog: Catalog, peers: u64) -> World {
 /// peer, and where it does not decode, it asks for all.
 #[test]
 fn asks_of_a_slow_link_stop_at_what_a_decode_takes() {
-    let asked = |catalog: Catalog, slow: bool| {
-        let mut world = adaptive(catalog, 2);
+    let asked = |mut catalog: Catalog, slow: bool| {
+        catalog.params.pull.link_adaptive = true;
+        let mut world = World::new(catalog, 2, InterestKind::All);
         world.node.set_link_slow(1, slow);
         let g = group(1);
         // The chunk gives the group's count and threshold.
@@ -2305,14 +2317,27 @@ fn pushes_go_to_fast_links_and_offers_to_slow_ones_are_bounded() {
             true => assert!(pushed + offered <= 4, "peer {peer}: {pushed} {offered}"),
         }
     }
-    assert_eq!(world.catalog.params.r, 2);
+    assert_eq!(world.catalog.params.push.r, 2);
 }
 
 /// A source that follows its links pushes each chunk to up to `r_fast` peers
 /// on links not slow, and every push it notes is written.
 #[test]
 fn an_adaptive_source_pushes_every_target_it_notes() {
-    let params = TypeParams { link_adaptive: true, r: 2, r_fast: 4, ..TypeParams::default() };
+    let params = TypeParams {
+        push: seacast_core::PushParams {
+            link_adaptive: true,
+            r: 2,
+            r_fast: 4,
+            ..Default::default()
+        },
+        availability: seacast_core::AvailabilityParams {
+            link_adaptive: true,
+            ..Default::default()
+        },
+        pull: seacast_core::PullParams { link_adaptive: true, ..Default::default() },
+        ..TypeParams::default()
+    };
     let mut world = World::new(Catalog::of(4, 4, params), 6, InterestKind::All);
     let g = group(1);
     let shards: Vec<_> = (0..4).map(|i| chunk(g, i, [0; 32])).collect();
@@ -2341,8 +2366,20 @@ fn an_adaptive_source_pushes_every_target_it_notes() {
 #[test]
 fn an_adaptive_source_stripes_over_the_links_that_keep_up() {
     for adaptive in [false, true] {
-        let params =
-            TypeParams { link_adaptive: adaptive, r: 2, r_fast: 2, ..TypeParams::default() };
+        let params = TypeParams {
+            push: seacast_core::PushParams {
+                link_adaptive: adaptive,
+                r: 2,
+                r_fast: 2,
+                ..Default::default()
+            },
+            availability: seacast_core::AvailabilityParams {
+                link_adaptive: adaptive,
+                ..Default::default()
+            },
+            pull: seacast_core::PullParams { link_adaptive: adaptive, ..Default::default() },
+            ..TypeParams::default()
+        };
         let mut world = World::new(Catalog::of(4, 4, params), 6, InterestKind::All);
         assert!(world.node.config.uplink_bps < world.node.config.stripe_uplink_bps);
         let g = group(1);
@@ -2371,9 +2408,17 @@ fn an_adaptive_source_stripes_over_the_links_that_keep_up() {
 #[test]
 fn slow_link_bounds_are_shares_of_the_coded_set() {
     let params = TypeParams {
-        link_adaptive: true,
-        slow_ask_pct: 75,
-        slow_offer_pct: 25,
+        push: seacast_core::PushParams { link_adaptive: true, ..Default::default() },
+        availability: seacast_core::AvailabilityParams {
+            link_adaptive: true,
+            slow_offer_pct: 25,
+            ..Default::default()
+        },
+        pull: seacast_core::PullParams {
+            link_adaptive: true,
+            slow_ask_pct: 75,
+            ..Default::default()
+        },
         ..TypeParams::default()
     };
     let mut world = World::new(Catalog::of(8, 4, params.clone()), 2, InterestKind::All);
@@ -2392,7 +2437,13 @@ fn slow_link_bounds_are_shares_of_the_coded_set() {
     // Pushes and offers to the slow peers 2 to 4 as chunks come from peer 1.
     let sent = |slow_offer_pct: u8| {
         let peers: u64 = 4;
-        let params = TypeParams { slow_offer_pct, ..params.clone() };
+        let params = TypeParams {
+            availability: seacast_core::AvailabilityParams {
+                slow_offer_pct,
+                ..(params.clone()).availability
+            },
+            ..params.clone()
+        };
         let mut world = World::new(Catalog::of(8, 4, params), peers, InterestKind::All);
         let fam = world.catalog.family(&g);
         for peer in 1..=peers {
@@ -2426,7 +2477,10 @@ fn slow_link_bounds_are_shares_of_the_coded_set() {
 #[test]
 fn cap_asks_bounds_the_asks_on_every_link() {
     let asked = |cap_asks: bool| {
-        let params = TypeParams { cap_asks, ..TypeParams::default() };
+        let params = TypeParams {
+            pull: seacast_core::PullParams { cap_asks, ..Default::default() },
+            ..TypeParams::default()
+        };
         let mut world = World::new(Catalog::of(8, 4, params), 2, InterestKind::All);
         let g = group(1);
         world.rpc(1, chunk_rpc(chunk(g, 0, [0; 32])));
@@ -2447,7 +2501,10 @@ fn cap_asks_bounds_the_asks_on_every_link() {
 fn refill_asks_takes_up_held_asks_as_chunks_arrive() {
     let asked_after_a_chunk = |refill_asks: bool| {
         let config = NodeConfig { max_asks_per_peer: 2, ..NodeConfig::default() };
-        let params = TypeParams { refill_asks, ..TypeParams::default() };
+        let params = TypeParams {
+            pull: seacast_core::PullParams { refill_asks, ..Default::default() },
+            ..TypeParams::default()
+        };
         let mut world = World::with_config(config, Catalog::of(8, 4, params), 2, InterestKind::All);
         let g = group(1);
         // The group opens with a chunk, then peer 1 offers the rest.
@@ -2504,15 +2561,14 @@ fn a_slow_link_is_not_pushed_to_while_fast_ones_fill_the_budget() {
     }
 }
 
-/// A node that is pull only pushes to nobody, and offers to all.
-#[cfg(feature = "pull-only")]
+/// A pull-only type pushes to nobody and offers to all.
 #[test]
-fn a_pull_only_node_makes_no_pushes() {
-    let sent = |config: NodeConfig| {
+fn a_pull_only_type_makes_no_pushes() {
+    let sent = |mut params: TypeParams| {
         let peers: u64 = 4;
-        let params = TypeParams { r: 3, ..TypeParams::default() };
+        params.push.r = 3;
         let catalog = Catalog::of(8, 4, params);
-        let mut world = World::with_config(config, catalog, peers, InterestKind::All);
+        let mut world = World::new(catalog, peers, InterestKind::All);
         let g = group(1);
         let fam = world.catalog.family(&g);
         for peer in 1..=peers {
@@ -2529,9 +2585,9 @@ fn a_pull_only_node_makes_no_pushes() {
         }
         out
     };
-    let all = sent(NodeConfig::default());
+    let all = sent(TypeParams::seacast());
     assert!((2..=4).all(|p| all[p].0));
-    let none = sent(NodeConfig { pull_only: true, ..NodeConfig::default() });
+    let none = sent(TypeParams::pull_only());
     assert!((2..=4).all(|p| none[p] == (false, true)), "{none:?}");
 }
 
@@ -2541,8 +2597,20 @@ fn a_pull_only_node_makes_no_pushes() {
 fn pushes_to_a_slow_link_stop_at_its_share() {
     let pushed = |slow_push_pct: u8| {
         let peers: u64 = 4;
-        let params =
-            TypeParams { link_adaptive: true, r: 3, slow_push_pct, ..TypeParams::default() };
+        let params = TypeParams {
+            push: seacast_core::PushParams {
+                link_adaptive: true,
+                r: 3,
+                slow_push_pct,
+                ..Default::default()
+            },
+            availability: seacast_core::AvailabilityParams {
+                link_adaptive: true,
+                ..Default::default()
+            },
+            pull: seacast_core::PullParams { link_adaptive: true, ..Default::default() },
+            ..TypeParams::default()
+        };
         let mut world = World::new(Catalog::of(8, 4, params), peers, InterestKind::All);
         let g = group(1);
         let fam = world.catalog.family(&g);
@@ -2579,8 +2647,20 @@ fn pushes_to_a_fast_link_stop_at_its_share() {
         let peers: u64 = 4;
         // No projection: it would stop the pushes before the bound does.
         let config = NodeConfig { project_enabled: false, ..NodeConfig::default() };
-        let params =
-            TypeParams { link_adaptive: true, r: 1, fast_push_pct, ..TypeParams::default() };
+        let params = TypeParams {
+            push: seacast_core::PushParams {
+                link_adaptive: true,
+                r: 1,
+                fast_push_pct,
+                ..Default::default()
+            },
+            availability: seacast_core::AvailabilityParams {
+                link_adaptive: true,
+                ..Default::default()
+            },
+            pull: seacast_core::PullParams { link_adaptive: true, ..Default::default() },
+            ..TypeParams::default()
+        };
         let catalog = Catalog::of(8, 4, params);
         let mut world = World::with_config(config, catalog, peers, InterestKind::All);
         let g = group(1);
@@ -2614,7 +2694,10 @@ fn pushes_to_a_fast_link_stop_at_its_share() {
 fn offers_go_to_offer_peers_at_most() {
     let offered = |offer_peers: usize| {
         let peers: u64 = 8;
-        let params = TypeParams { offer_peers, ..TypeParams::default() };
+        let params = TypeParams {
+            availability: seacast_core::AvailabilityParams { offer_peers, ..Default::default() },
+            ..TypeParams::default()
+        };
         let mut world = World::new(Catalog::of(8, 4, params), peers, InterestKind::All);
         let g = group(1);
         let fam = world.catalog.family(&g);
@@ -2679,7 +2762,7 @@ fn a_dropped_group_is_not_acted_on() {
     let mut world = World::new(Catalog::new(8, 8), 2, InterestKind::All);
     let g = group(1);
     let gossiped = |world: &World| {
-        world.node.gossip_history.gossip_group_bits(&[]).iter().any(|&(of, _)| of == g)
+        world.node.availability.gossip_history.gossip_group_bits(&[]).iter().any(|&(of, _)| of == g)
     };
     world.rpc(1, chunk_rpc(chunk(g, 0, [0; 32])));
     assert!(gossiped(&world));
@@ -2796,10 +2879,10 @@ fn a_probe_is_judged_only_once_written_and_while_its_claimant_stays() {
         let rec = world.node.groups.get(&g).expect("open");
         assert_eq!(rec.deferred, Some(true));
         let (ask, duty_at) = (Ask::new(g, rec.probe.expect("probed")), rec.duty_at);
-        assert!(world.node.promises.get(ask, 2).is_none());
+        assert!(world.node.pull.promises.get(ask, 2).is_none());
         if case != Case::Unwritten {
             assert!(world.drain(2).iter().any(|e| e.wants.iter().any(|w| w.probe)));
-            assert!(world.node.promises.get(ask, 2).is_some());
+            assert!(world.node.pull.promises.get(ask, 2).is_some());
         }
         if case == Case::Closed {
             world.node.disconnect_peer(2, &mut world.env, &mut world.store);
@@ -2830,11 +2913,10 @@ fn a_probe_is_judged_only_once_written_and_while_its_claimant_stays() {
 /// `offer_at_publish`).
 #[test]
 fn a_pull_only_source_offers_at_publish() {
-    let mut catalog = Catalog::new(2, 2);
-    catalog.params.eager = false;
+    let catalog = Catalog::of(2, 2, TypeParams::pull_only());
     let mut world = World::new(catalog, 4, InterestKind::All);
     // Two colours, each pool the links: chunk 0 is colour 0, chunk 1 colour 1.
-    world.catalog.params.m = 2;
+    world.catalog.params.relations.m = 2;
     let g = group(1);
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
@@ -2852,8 +2934,13 @@ fn a_pull_only_source_offers_at_publish() {
 /// publish, and an acknowledgement offers nothing more (`seacast.md` §4.7).
 #[test]
 fn a_source_may_offer_at_publish() {
-    let params =
-        TypeParams { source_offers: seacast_core::SourceOffers::Publish, ..TypeParams::default() };
+    let params = TypeParams {
+        availability: seacast_core::AvailabilityParams {
+            source_offers: seacast_core::SourceOffers::Publish,
+            ..Default::default()
+        },
+        ..TypeParams::default()
+    };
     let mut world = World::new(Catalog::of(2, 2, params), 4, InterestKind::All);
     let g = group(1);
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
@@ -2957,7 +3044,7 @@ fn a_second_id_for_a_received_index_is_not_forwarded() {
     world.drain(1);
     // Clear gossip history by shifting it out.
     for _ in 0..4 {
-        world.node.gossip_history.shift(&[]);
+        world.node.availability.gossip_history.shift(&[]);
     }
 
     // Second copy with a different unseen id: acknowledged to sender, not
@@ -2968,7 +3055,7 @@ fn a_second_id_for_a_received_index_is_not_forwarded() {
     let acks = world.drain(2);
     assert!(acks.iter().any(|e| e.haves.iter().any(|h| !h.offer && h.group == g && h.bits.has(0))));
     assert!(world.drain(3).is_empty());
-    assert!(world.node.gossip_history.gossip_group_bits(&[]).is_empty());
+    assert!(world.node.availability.gossip_history.gossip_group_bits(&[]).is_empty());
 
     // Now test an index held only as rebuilt: open g2 with chunk 1, decode to
     // rebuild chunk 0, drain, then receive chunk 0 under an unseen id.
@@ -2983,7 +3070,7 @@ fn a_second_id_for_a_received_index_is_not_forwarded() {
         world.drain(peer);
     }
     for _ in 0..4 {
-        world.node.gossip_history.shift(&[]);
+        world.node.availability.gossip_history.shift(&[]);
     }
     assert!(world.node.groups.bits(&g2, GroupBits::Rebuilt).is_some_and(|b| b.has(0)));
     assert!(!world.node.groups.bits(&g2, GroupBits::Received).is_some_and(|b| b.has(0)));
@@ -2995,7 +3082,7 @@ fn a_second_id_for_a_received_index_is_not_forwarded() {
     let forwarded = world.drain(2).iter().any(|e| e.chunk.is_some() || !e.haves.is_empty()) ||
         world.drain(3).iter().any(|e| e.chunk.is_some() || !e.haves.is_empty());
     assert!(forwarded);
-    assert!(!world.node.gossip_history.gossip_group_bits(&[]).is_empty());
+    assert!(!world.node.availability.gossip_history.gossip_group_bits(&[]).is_empty());
 }
 
 /// A writer mid-write keeps its place in the window's waiter line without
@@ -3084,7 +3171,7 @@ fn publish_answers_standing_requests() {
     let mut rpc = Rpc::default();
     let _ = rpc.wants.push(Want::standing(g, Bitmap::singleton(1)));
     world.rpc(1, rpc);
-    assert!(world.node.standing.contains_key(&(g, 1)));
+    assert!(world.node.pull.standing.contains_key(&(g, 1)));
 
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
@@ -3104,7 +3191,10 @@ fn publish_answers_standing_requests() {
 /// (`seacast.md` §4.5).
 #[test]
 fn offers_exempt_from_serve_budget_and_duplicate_asks_counted_once() {
-    let params = TypeParams { max_served_per_heartbeat: 1, ..TypeParams::default() };
+    let params = TypeParams {
+        pull: seacast_core::PullParams { max_served_per_heartbeat: 1, ..Default::default() },
+        ..TypeParams::default()
+    };
     let mut world = World::new(Catalog::of(8, 8, params), 2, InterestKind::All);
     let g = group(1);
     for i in 0..3 {
@@ -3142,7 +3232,7 @@ fn offers_exempt_from_serve_budget_and_duplicate_asks_counted_once() {
 fn the_host_keeps_the_relations() {
     let relation = (1, TYPE, 0, 0);
     let mut catalog = Catalog::new(8, 8);
-    catalog.params.host_relations = true;
+    catalog.params.relations.host_relations = true;
     let mut world = World::new(catalog, 2, InterestKind::All);
     world.heartbeat();
     let mut rpc = Rpc::default();
@@ -3276,7 +3366,10 @@ fn asked(sent: &[seacast_core::QueueEntry<Vec<u8>>]) -> Bitmap {
 #[test]
 fn a_forwarder_pushes_within_the_push_phase() {
     let world = |push_phase: f64| {
-        let params = TypeParams { r: 3, push_phase, ..TypeParams::default() };
+        let params = TypeParams {
+            push: seacast_core::PushParams { r: 3, push_phase, ..Default::default() },
+            ..TypeParams::default()
+        };
         let mut world = World::new(Catalog::of(8, 8, params), 4, InterestKind::All);
         for peer in 1..=4 {
             world.node.push_out.insert((peer, TYPE, 0, 0));
@@ -3315,7 +3408,10 @@ fn a_forwarder_pushes_within_the_push_phase() {
 /// free again when the chunk comes or the ask's window has passed.
 #[test]
 fn the_asks_of_one_peer_for_one_group_are_bounded() {
-    let params = TypeParams { refill_asks: true, ask_limit: 1, ..TypeParams::default() };
+    let params = TypeParams {
+        pull: seacast_core::PullParams { refill_asks: true, ask_limit: 1, ..Default::default() },
+        ..TypeParams::default()
+    };
     let mut world = World::new(Catalog::of(8, 8, params), 2, InterestKind::All);
     let (g, other) = (group(1), group(2));
     let offer = |world: &mut World, peer: PeerId, group: GroupId| {
@@ -3357,7 +3453,7 @@ fn the_asks_of_one_peer_for_one_group_are_bounded() {
 
     world.node.disconnect_peer(1, &mut world.env, &mut world.store);
     assert_eq!(world.node.pairs.asks(&(1, g)), 0);
-    assert!(world.node.asked_at.iter().all(|(_, asked)| asked.1 != 1));
+    assert!(world.node.pull.asked_at.iter().all(|(_, asked)| asked.1 != 1));
 }
 
 /// A place under `ask_limit` is the peer's until the peer answers. Where the
@@ -3369,7 +3465,14 @@ fn a_place_is_its_peers_until_the_peer_answers() {
     let g = group(1);
     // Peer 1 is asked for an index, which comes from peer 2.
     let crossed = || {
-        let params = TypeParams { refill_asks: true, ask_limit: 1, ..TypeParams::default() };
+        let params = TypeParams {
+            pull: seacast_core::PullParams {
+                refill_asks: true,
+                ask_limit: 1,
+                ..Default::default()
+            },
+            ..TypeParams::default()
+        };
         let mut world = World::new(Catalog::of(8, 8, params), 2, InterestKind::All);
         let mut rpc = Rpc::default();
         let _ = rpc.haves.push(Have::offer(g, Bitmap::all_bits(8)));
@@ -3398,7 +3501,10 @@ fn a_place_is_its_peers_until_the_peer_answers() {
 #[test]
 fn the_rarest_index_is_asked_for_first() {
     let asks = |rarest_asks: bool| {
-        let params = TypeParams { rarest_asks, ask_limit: 1, ..TypeParams::default() };
+        let params = TypeParams {
+            pull: seacast_core::PullParams { rarest_asks, ask_limit: 1, ..Default::default() },
+            ..TypeParams::default()
+        };
         let mut catalog = Catalog::of(8, 8, params);
         catalog.gated = true;
         let mut world = World::new(catalog, 3, InterestKind::All);
@@ -3428,7 +3534,7 @@ fn the_rarest_index_is_asked_for_first() {
 fn a_type_has_its_own_ask_window() {
     let asked_again = |ask_window: f64, after: f64| {
         let mut catalog = Catalog::new(8, 8);
-        catalog.params.ask_window = ask_window;
+        catalog.params.pull.ask_window = ask_window;
         let mut world = World::new(catalog, 2, InterestKind::All);
         let g = group(1);
         for peer in 1..=2 {
@@ -3452,15 +3558,11 @@ fn a_type_has_its_own_ask_window() {
     assert!(asked_again(1.0, 1.1));
 }
 
-/// A type as EIP-8529 recommends (`TypeParams::woof`): a chunk forwarded is
-/// pushed to no peer and told to every peer on the topic, a peer is asked for
-/// one index of a group at a time and the next as a chunk comes, and a chunk
-/// asked for is sent once.
 #[test]
-fn a_node_as_eip_8529_recommends() {
+fn woof_pushes_and_pulls_with_its_preset_limits() {
     let mut catalog = Catalog::new(64, 64);
     catalog.params = TypeParams::woof(16_384);
-    assert_eq!(catalog.params.ask_window, 0.500 + 16e-6 * 16_384.0);
+    assert_eq!(catalog.params.pull.ask_window, 0.500 + 16e-6 * 16_384.0);
     let mut world = World::new(catalog, 4, InterestKind::All);
     for peer in 1..=4 {
         let (env, catalog) = (&mut world.env, &world.catalog);
@@ -3468,12 +3570,15 @@ fn a_node_as_eip_8529_recommends() {
         world.drain(peer);
     }
     let g = group(1);
+    let first_seen = world.env.now;
     world.rpc(1, chunk_rpc(chunk(g, 0, [0; 32])));
+    let mut pushes = 0;
     for peer in 2..=4 {
         let sent = world.drain(peer);
-        assert!(sent.iter().all(|e| e.chunk.is_none()));
+        pushes += sent.iter().filter(|e| e.chunk.is_some()).count();
         assert!(sent.iter().flat_map(|e| e.haves.iter()).any(|h| h.bits.has(0)));
     }
+    assert_eq!(pushes, 2);
     world.drain(1);
 
     // Two peers offer the rest: each is asked for one index, not the same.
@@ -3483,6 +3588,18 @@ fn a_node_as_eip_8529_recommends() {
         world.rpc(peer, rpc);
         asked(&world.drain(peer))
     };
+    assert!(offer(&mut world, 1).is_empty());
+    world.env.now = first_seen + 0.049;
+    world.node.on_groups_authenticated(
+        &[g],
+        &mut world.env,
+        &mut world.catalog,
+        &mut world.rng,
+        &mut world.store,
+    );
+    assert!(asked(&world.drain(1)).is_empty());
+    assert!(offer(&mut world, 2).is_empty());
+    world.env.now = first_seen + 0.051;
     let (first, second) = (offer(&mut world, 1), offer(&mut world, 2));
     assert_eq!((first.popcount(), second.popcount()), (1, 1));
     assert!((first & second).is_empty() && !first.has(0));
@@ -3491,23 +3608,81 @@ fn a_node_as_eip_8529_recommends() {
     assert_eq!(next.popcount(), 1);
     assert!((next & (first | second)).is_empty());
 
+    for peer in 2..=4 {
+        world.drain(peer);
+    }
+    world.env.now = first_seen + 0.251;
+    let late = (1..64).find(|&i| !(first | second | next).has(i)).unwrap();
+    world.rpc(1, chunk_rpc(chunk(g, late, [0; 32])));
+    for peer in 2..=4 {
+        let sent = world.drain(peer);
+        assert!(sent.iter().all(|e| e.chunk.is_none()));
+        assert!(sent.iter().flat_map(|e| e.haves.iter()).any(|h| h.bits.has(late)));
+    }
+
     // A chunk asked for twice by a peer is sent to it once.
     for sent in [1, 0] {
         let mut rpc = Rpc::default();
-        let _ = rpc.wants.push(Want::direct(g, Bitmap::singleton(0)));
+        let _ = rpc.wants.push(Want::direct(g, Bitmap::singleton(late)));
         world.rpc(3, rpc);
         assert_eq!(world.drain(3).iter().filter(|e| e.chunk.is_some()).count(), sent);
     }
     assert_eq!(world.env.penalties, 0);
 }
 
-/// A coded group's source as EIP-8529 recommends pushes its one peer `K`
-/// chunks: no other node pushes, so no second sender is counted on
-/// (`TypeParams::fan_in`).
+#[test]
+fn pull_only_woof_serves_the_first_request_without_a_push() {
+    let params = TypeParams::woof_pull_only(16_384);
+    assert_eq!(params.push.push_phase, 0.0);
+    assert_eq!(params.pull.start_delay, 0.0);
+    let mut source = World::new(Catalog::of(2, 2, params.clone()), 1, InterestKind::All);
+    let mut receiver = World::new(Catalog::of(2, 2, params), 1, InterestKind::All);
+    for world in [&mut source, &mut receiver] {
+        assert!(world.node.relation_added(1, TYPE, 0, 0, &mut world.env, &world.catalog));
+        world.drain(1);
+    }
+
+    let g = group(1);
+    let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
+    source.node.publish(
+        g,
+        Shape { n: 2, k: 2 },
+        &shards,
+        &mut source.env,
+        &source.catalog,
+        &mut source.rng,
+    );
+    let mut offered = Bitmap::new();
+    for entry in source.drain(1) {
+        assert!(entry.chunk.is_none());
+        for offer in entry.haves.iter().filter(|h| h.offer) {
+            offered |= offer.bits;
+        }
+        receiver.rpc(1, Rpc { haves: entry.haves, ..Rpc::default() });
+    }
+    assert_eq!(offered, Bitmap::all_bits(2));
+
+    let requests = receiver.drain(1);
+    let requested = asked(&requests);
+    assert_eq!(requested.popcount(), 1);
+    for entry in requests {
+        source.rpc(1, Rpc { wants: entry.wants, ..Rpc::default() });
+    }
+    let sent: Vec<_> = source.drain(1).into_iter().filter_map(|e| e.chunk).collect();
+    assert_eq!(sent.len(), 1);
+    assert!(requested.has(sent[0].index));
+}
+
+/// A coded group's source under WOOF pushes its one peer `K` chunks:
+/// `fan_in = 1` counts only this sender's unconfirmed pushes in the
+/// projection (`PushParams::fan_in`).
 #[test]
 fn a_coded_source_as_eip_8529_recommends_pushes_k_to_its_one_peer() {
     let pushed = |fan_in: u32| {
-        let params = TypeParams { fan_in, ..TypeParams::woof(16_384) };
+        let params = TypeParams {
+            push: seacast_core::PushParams { fan_in, ..(TypeParams::woof(16_384)).push },
+            ..TypeParams::woof(16_384)
+        };
         let mut world = World::new(Catalog::of(8, 4, params), 1, InterestKind::All);
         let (env, catalog) = (&mut world.env, &world.catalog);
         assert!(world.node.relation_added(1, TYPE, 0, 0, env, catalog));
@@ -3518,7 +3693,7 @@ fn a_coded_source_as_eip_8529_recommends_pushes_k_to_its_one_peer() {
         world.node.publish(g, Shape { n: 8, k: 4 }, &shards, env, catalog, rng);
         world.drain(1).iter().filter(|e| e.chunk.is_some()).count()
     };
-    assert_eq!(TypeParams::woof(16_384).fan_in, 1);
+    assert_eq!(TypeParams::woof(16_384).push.fan_in, 1);
     assert_eq!((pushed(1), pushed(2)), (4, 2));
 }
 
@@ -3574,6 +3749,264 @@ fn group2(tag: u32) -> GroupId {
     GroupId::new(TYPE2, group(tag).key, 0)
 }
 
+#[test]
+fn live_link_changes_affect_each_types_push_policy() {
+    let mut params = TypeParams::seacast();
+    params.push.link_adaptive = true;
+    params.push.r_fast = 4;
+    let mut world = two_types(params, TypeParams::woof(16_384), 4);
+
+    let publish_and_count = |world: &mut World, group| {
+        let shard = chunk(group, 0, [0; 32]);
+        world.node.publish(
+            group,
+            Shape { n: 1, k: 1 },
+            &[shard],
+            &mut world.env,
+            &world.catalog,
+            &mut world.rng,
+        );
+        (1..=4)
+            .map(|peer| world.drain(peer).iter().filter(|entry| entry.chunk.is_some()).count())
+            .sum::<usize>()
+    };
+    for (tag, slow, seacast_copies) in [(1, false, 4), (2, true, 2), (3, false, 4)] {
+        for peer in 1..=4 {
+            world.node.set_link_slow(peer, slow);
+        }
+        assert_eq!(publish_and_count(&mut world, group(tag)), seacast_copies);
+        assert_eq!(publish_and_count(&mut world, group2(tag)), 2);
+    }
+}
+
+#[test]
+fn offer_filter_uses_link_status_at_write() {
+    let mut params = TypeParams::pull_only();
+    params.availability.link_adaptive = true;
+    let mut world = World::new(Catalog::of(4, 2, params), 2, InterestKind::All);
+    let g = group(1);
+    let shards: Vec<_> = (0..4).map(|i| chunk(g, i, [0; 32])).collect();
+    world.node.publish(
+        g,
+        Shape { n: 4, k: 2 },
+        &shards,
+        &mut world.env,
+        &world.catalog,
+        &mut world.rng,
+    );
+    world.node.set_link_slow(1, true);
+
+    let offered = |world: &mut World, peer| {
+        world
+            .drain(peer)
+            .iter()
+            .flat_map(|entry| entry.haves.iter())
+            .filter(|have| have.offer)
+            .map(|have| have.bits.popcount())
+            .sum::<u32>()
+    };
+    assert_eq!(offered(&mut world, 1), 2);
+    assert_eq!(offered(&mut world, 2), 4);
+}
+
+#[test]
+fn woof_start_delay_timer_asks_rarest_first() {
+    let mut catalog = Catalog::new(4, 4);
+    catalog.params = TypeParams::woof(16_384);
+    let mut world = World::new(catalog, 2, InterestKind::All);
+    for peer in 1..=2 {
+        assert!(world.node.relation_added(peer, TYPE, 0, 0, &mut world.env, &world.catalog));
+        world.drain(peer);
+    }
+    let g = group(1);
+    world.env.scheduled.clear();
+    world.env.retries = 0;
+
+    // Peer 1 offers {0, 1, 2, 3}; peer 2 offers {0, 1, 2}. Index 3 is rarest.
+    let mut rpc1 = Rpc::default();
+    let _ = rpc1.haves.push(Have::offer(g, Bitmap::all_bits(4)));
+    world.rpc(1, rpc1);
+    let mut rpc2 = Rpc::default();
+    let _ = rpc2.haves.push(Have::offer(g, Bitmap::all_bits(3)));
+    world.rpc(2, rpc2);
+
+    assert_eq!(world.env.retries, 1);
+    assert!(asked(&world.drain(1)).is_empty());
+    assert!(asked(&world.drain(2)).is_empty());
+
+    let (at, event) = world
+        .env
+        .scheduled
+        .iter()
+        .copied()
+        .find(|(_, ev)| matches!(ev, TimerEvent::RetryOffer(_)))
+        .expect("start timer scheduled");
+    world.env.now = at;
+    let (env, catalog, rng, store) =
+        (&mut world.env, &mut world.catalog, &mut world.rng, &mut world.store);
+    world.node.on_timer(event, env, catalog, rng, store);
+
+    let ask1 = asked(&world.drain(1));
+    let ask2 = asked(&world.drain(2));
+    assert_eq!(ask1, Bitmap::singleton(3));
+    assert_eq!(ask2.popcount(), 1);
+    assert!(!ask2.has(3));
+}
+
+#[test]
+fn start_delay_early_timer_rearms_and_full_retry_armed_falls_back_to_heartbeat() {
+    // 1. An early start-delay timer re-arms without asking.
+    let mut catalog = Catalog::new(4, 4);
+    catalog.params = TypeParams::woof(16_384);
+    let mut world = World::new(catalog, 1, InterestKind::All);
+    assert!(world.node.relation_added(1, TYPE, 0, 0, &mut world.env, &world.catalog));
+    world.drain(1);
+    let g = group(1);
+    world.env.scheduled.clear();
+    world.env.retries = 0;
+    let mut rpc = Rpc::default();
+    let _ = rpc.haves.push(Have::offer(g, Bitmap::all_bits(4)));
+    world.rpc(1, rpc);
+    assert_eq!(world.env.retries, 1);
+    let (_, event) = world
+        .env
+        .scheduled
+        .iter()
+        .copied()
+        .find(|(_, ev)| matches!(ev, TimerEvent::RetryOffer(_)))
+        .expect("start timer scheduled");
+    world.env.now += 0.010;
+    let (env, catalog, rng, store) =
+        (&mut world.env, &mut world.catalog, &mut world.rng, &mut world.store);
+    world.node.on_timer(event, env, catalog, rng, store);
+    assert!(asked(&world.drain(1)).is_empty());
+    assert_eq!(world.env.retries, 2);
+
+    // 2. When retry_armed is full, the group falls back to held_groups and is asked
+    //    on the next heartbeat past start_delay instead of stranding.
+    let mut config = NodeConfig::default();
+    config.capacities.max_asks = 1;
+    let mut catalog = Catalog::new(4, 4);
+    catalog.params = TypeParams::woof(16_384);
+    let mut world = World::with_config(config, catalog, 1, InterestKind::All);
+    assert!(world.node.relation_added(1, TYPE, 0, 0, &mut world.env, &world.catalog));
+    world.drain(1);
+    world.node.pull.retry_armed.insert(Ask::new(group(99), 0));
+    world.env.retries = 0;
+    let g2 = group(2);
+    let mut rpc = Rpc::default();
+    let _ = rpc.haves.push(Have::offer(g2, Bitmap::all_bits(2)));
+    world.rpc(1, rpc);
+    assert_eq!(world.env.retries, 0);
+    world.env.now += 0.060;
+    world.heartbeat();
+    assert_eq!(asked(&world.drain(1)).popcount(), 1);
+}
+
+#[test]
+fn woof_push_and_pull_only_policies_coexist_on_one_node() {
+    let mut catalog = Catalog::of(4, 2, TypeParams::woof(16_384));
+    catalog.second = Some(TypeParams::woof_pull_only(16_384));
+    let mut config = NodeConfig { uplink_bps: 1000e6, ..NodeConfig::default() };
+    config.capacities.max_types = 2;
+    let mut world = World::with_config(config, catalog, 4, InterestKind::All);
+    for peer in 1..=4 {
+        let mut rpc = Rpc::default();
+        let _ = rpc.joins.push(Join { object_type: TYPE2, ..peer_join(InterestKind::All) });
+        world.rpc(peer, rpc);
+        assert!(world.node.relation_added(peer, TYPE, 0, 0, &mut world.env, &world.catalog));
+        assert!(world.node.relation_added(peer, TYPE2, 0, 0, &mut world.env, &world.catalog));
+        world.drain(peer);
+    }
+
+    // Publish: WOOF pushes each chunk to 2 peers even on a fast uplink;
+    // pull-only WOOF pushes none and offers to all 4 peers.
+    let (g_push, g_pull) = (group(1), group2(1));
+    let push_shard = [chunk(g_push, 0, [0; 32])];
+    world.node.publish(
+        g_push,
+        Shape { n: 1, k: 1 },
+        &push_shard,
+        &mut world.env,
+        &world.catalog,
+        &mut world.rng,
+    );
+    let push_pub: usize =
+        (1..=4).map(|p| world.drain(p).iter().filter(|e| e.chunk.is_some()).count()).sum();
+    assert_eq!(push_pub, 2);
+
+    let pull_shard = [chunk(g_pull, 0, [0; 32])];
+    world.node.publish(
+        g_pull,
+        Shape { n: 1, k: 1 },
+        &pull_shard,
+        &mut world.env,
+        &world.catalog,
+        &mut world.rng,
+    );
+    for peer in 1..=4 {
+        let sent = world.drain(peer);
+        assert!(sent.iter().all(|e| e.chunk.is_none()));
+        assert!(sent.iter().flat_map(|e| e.haves.iter()).any(|h| h.offer && h.bits.has(0)));
+    }
+
+    // Relay within push phase: WOOF pushes to 2; pull-only WOOF pushes 0.
+    let (r_push, r_pull) = (group(2), group2(2));
+    world.rpc(1, chunk_rpc(chunk(r_push, 0, [0; 32])));
+    world.drain(1);
+    let relay_push: usize =
+        (2..=4).map(|p| world.drain(p).iter().filter(|e| e.chunk.is_some()).count()).sum();
+    assert_eq!(relay_push, 2);
+
+    world.rpc(1, chunk_rpc(chunk(r_pull, 0, [0; 32])));
+    world.drain(1);
+    for peer in 2..=4 {
+        let sent = world.drain(peer);
+        assert!(sent.iter().all(|e| e.chunk.is_none()));
+        assert!(sent.iter().flat_map(|e| e.haves.iter()).any(|h| h.offer && h.bits.has(0)));
+    }
+
+    // Rebuilt coded chunks: WOOF respects PUSH_PEERS = 2 per chunk;
+    // pull-only WOOF pushes none and offers instead.
+    world.rpc(1, chunk_rpc(chunk(r_push, 1, [0; 32])));
+    for peer in 1..=4 {
+        world.drain(peer);
+    }
+    let (env, catalog, rng) = (&mut world.env, &mut world.catalog, &mut world.rng);
+    world.node.decode_group(r_push, env, catalog, rng);
+    let rebuilt_push: usize = (1..=4)
+        .map(|p| {
+            world.drain(p).iter().filter(|e| e.chunk.as_ref().is_some_and(|c| c.index == 2)).count()
+        })
+        .sum();
+    assert_eq!(rebuilt_push, 2);
+
+    world.rpc(1, chunk_rpc(chunk(r_pull, 1, [0; 32])));
+    for peer in 1..=4 {
+        world.drain(peer);
+    }
+    let (env, catalog, rng) = (&mut world.env, &mut world.catalog, &mut world.rng);
+    world.node.decode_group(r_pull, env, catalog, rng);
+    for peer in 1..=4 {
+        assert!(world.drain(peer).iter().all(|e| e.chunk.is_none()));
+    }
+}
+
+#[test]
+fn live_link_changes_affect_pull_ask_cap() {
+    let mut params = TypeParams::seacast();
+    params.pull.link_adaptive = true;
+    let mut world = World::new(Catalog::of(8, 4, params), 1, InterestKind::All);
+
+    for (tag, slow, expected_asks) in [(1, true, 4), (2, false, 8), (3, true, 4)] {
+        world.node.set_link_slow(1, slow);
+        let mut rpc = Rpc::default();
+        let _ = rpc.haves.push(Have::offer(group(tag), Bitmap::all_bits(8)));
+        world.rpc(1, rpc);
+        assert_eq!(asked(&world.drain(1)).popcount(), expected_asks);
+    }
+}
+
 /// Every type has its heartbeat on the node's one timer: a beat is the
 /// heartbeat of the types next due, and `heartbeat_delay` the time to the
 /// next beat. What a type counts by heartbeat, it counts by its own: a
@@ -3599,7 +4032,7 @@ fn a_type_has_its_own_heartbeat() {
     };
     let held = |world: &World, g: GroupId| world.node.pairs.peer_has(&(1, g)).is_some();
     let gossiped = |world: &World, g: GroupId| {
-        world.node.gossip_history.gossip_group_bits(&[]).iter().any(|&(of, _)| of == g)
+        world.node.availability.gossip_history.gossip_group_bits(&[]).iter().any(|&(of, _)| of == g)
     };
     let mut delays = Vec::new();
     let mut beat = |world: &mut World| {
@@ -3649,8 +4082,14 @@ fn a_type_has_its_own_heartbeat() {
 /// taken, and the chunks served.
 #[test]
 fn a_type_has_its_own_bounds_in_a_heartbeat() {
-    let bounded =
-        TypeParams { max_ihave_messages: 2, max_served_per_heartbeat: 1, ..TypeParams::default() };
+    let bounded = TypeParams {
+        pull: seacast_core::PullParams {
+            max_ihave_messages: 2,
+            max_served_per_heartbeat: 1,
+            ..Default::default()
+        },
+        ..TypeParams::default()
+    };
     let mut world = two_types(bounded, TypeParams::default(), 2);
     let offer = |world: &mut World, g: GroupId| {
         let mut rpc = Rpc::default();

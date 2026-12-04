@@ -7,8 +7,3 @@ description = "Standalone sans-io state machine and pluggable traits for SEACAST
 
 [dependencies]
 fxhash = "0.2"
-
-[features]
-# A node may push nothing (`NodeConfig::pull_only`). Not in the
-# specification.
-pull-only = []

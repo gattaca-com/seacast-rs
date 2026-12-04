@@ -247,6 +247,38 @@ pub const HEARTBEAT: f64 = 0.700;
 /// is disseminated: those are the node's in the specification.
 #[derive(Debug, Clone)]
 pub struct TypeParams {
+    pub relations: RelationParams,
+    pub push: PushParams,
+    pub availability: AvailabilityParams,
+    pub pull: PullParams,
+    pub repair: RepairParams,
+    pub retention: RetentionParams,
+    /// A chunk is written to a peer once, pushed or served: a second write
+    /// of it is dropped at the write (`sent_to`). Off, a chunk pushed to a
+    /// peer is also served to it. Not in the specification.
+    pub send_once: bool,
+    /// Heartbeat period in seconds (`HEARTBEAT = 0.700s`). The types whose
+    /// heartbeat is due run at one firing of the node's one heartbeat timer
+    /// (`SeacastNode::heartbeat_delay`). To the nanosecond.
+    pub heartbeat: f64,
+    /// Most indices a group of this type has, before its count is known: a
+    /// WANT's index bound (`MAX_INDICES`, `seacast.md` §4.5) and
+    /// [`CapacityConfig::size_for`]'s.
+    pub max_indices: u32,
+    /// Most groups of this type the domain takes in one of its slots. Not in
+    /// the specification: read by [`CapacityConfig::size_for`] only.
+    pub max_groups_per_slot: u32,
+}
+
+impl Default for TypeParams {
+    fn default() -> Self {
+        Self::seacast()
+    }
+}
+
+/// Per-type relation membership, colouring, floor, cap and backoff settings.
+#[derive(Debug, Clone, Copy)]
+pub struct RelationParams {
     /// Number of colours of the push relation (`M`, `[D10]`).
     pub m: u16,
     /// Floor of in-pushers per family and colour (`F_LO`, `[D10]`).
@@ -272,8 +304,36 @@ pub struct TypeParams {
     /// Families a peer of high custody counts for in a floor that asks for
     /// diversity (`COVER_HIGH`, §1.3, `[D12]`).
     pub cover_high: usize,
-    /// Announce width beyond the relation (`ANNOUNCE_EXTRA`, `[D5]`).
-    pub announce_extra: AnnounceWidth,
+    /// Seconds after a PRUNE this node receives during which it does not graft
+    /// that peer again for the relation the PRUNE named (`PRUNE_BACKOFF`).
+    pub prune_backoff: f64,
+    /// Maximum `(family, colour)` relation pairs per link for this type, in
+    /// any state (`MAX_RELATIONS`, `seacast.md` §4.1, §6.3).
+    pub max_relations: usize,
+}
+
+impl Default for RelationParams {
+    fn default() -> Self {
+        Self {
+            m: 1,
+            f_lo: 6,
+            f_hi: 12,
+            d_out: 8,
+            d_out_fast: 8,
+            d_out_max: 12,
+            symmetric: false,
+            host_relations: false,
+            cover_high: 1,
+            prune_backoff: 12.0,
+            max_relations: 256,
+        }
+    }
+}
+
+/// Per-type unsolicited push settings: eager enablement, relay phase,
+/// fanout, projection, proof guard and link-speed bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct PushParams {
     /// Whether chunks of this type are pushed eagerly (`EAGER`; `false` for
     /// rows).
     pub eager: bool,
@@ -285,9 +345,102 @@ pub struct TypeParams {
     /// Whether rebuilt chunks are pushed using source per-chunk budget `R_NODE`
     /// (`REPAIR_BUDGET`, `[D4]`).
     pub repair_budget: bool,
-    /// How long a peer's `claim_all` defers our own later decode duty
-    /// (`DEFER_WINDOW`, `R5`, `[D4]`).
-    pub defer_window: f64,
+    /// Base push degree (`R = 2` with erasure coding, `3` uncoded).
+    pub r: usize,
+    /// Fast uplink push degree (`R_FAST = 6`, `[c17]`).
+    pub r_fast: usize,
+    /// Proof guard grace period in seconds (`GUARD_GRACE = 0.200s`, `[c16]`).
+    pub guard_grace: f64,
+    /// Projection fan-in factor (`FAN_IN = 2`, `[c12]`).
+    pub fan_in: u32,
+    /// The share of a coded group's `N`, in percent, a peer on a slow link
+    /// is pushed up to, counting what it is known to hold; past it the
+    /// chunk is offered. 100 is no bound.
+    pub slow_push_pct: u8,
+    /// As `slow_push_pct`, of a peer on a link that is not slow. 50 is `K`
+    /// for a group with as much parity as data: the peer is pushed what it
+    /// needs to decode and no more, and the chunks past it go to the peers
+    /// that are not full, the slow links' among them. 100 is no bound.
+    pub fast_push_pct: u8,
+    /// Push entry lifetime in heartbeats (`PUSH_TTL = 6`).
+    pub push_ttl: u32,
+    /// Adapt pushes to live connection status (`SeacastNode::set_link_slow`):
+    /// widen source candidates to all links of the type, prefer links not slow
+    /// up to `r_fast`, and cap coded-group pushes by `slow_push_pct` /
+    /// `fast_push_pct`.
+    pub link_adaptive: bool,
+}
+
+impl Default for PushParams {
+    fn default() -> Self {
+        Self {
+            eager: true,
+            push_phase: f64::INFINITY,
+            repair_budget: false,
+            r: 2,
+            r_fast: 6,
+            guard_grace: 0.200,
+            fan_in: 2,
+            slow_push_pct: 100,
+            fast_push_pct: 100,
+            push_ttl: 6,
+            link_adaptive: false,
+        }
+    }
+}
+
+/// Per-type holdings, offer scope, gossip pacing and write-time offer
+/// filtering settings.
+#[derive(Debug, Clone, Copy)]
+pub struct AvailabilityParams {
+    /// Announce width beyond the relation (`ANNOUNCE_EXTRA`, `[D5]`).
+    pub announce_extra: AnnounceWidth,
+    /// When a source offers its chunks (`SOURCE_OFFERS`).
+    pub source_offers: SourceOffers,
+    /// The most peers a chunk is offered to as it is forwarded, and a group
+    /// as it is published, sampled when there are more. Heartbeat gossip and
+    /// rebuilt chunks are not bounded by it. Not in the specification.
+    pub offer_peers: usize,
+    /// `[P4]`: Merge source holdings still waiting in the urgent queue
+    /// (`MERGE_HOLDINGS`, §4.2).
+    pub merge_holdings: bool,
+    /// The share of a coded group's `N`, in percent, a peer on a slow link
+    /// is offered up to, counting what it is known to hold. 50 is `K` for a
+    /// group with as much parity as data.
+    pub slow_offer_pct: u8,
+    /// Holding entry lifetime in heartbeats (`HAVE_TTL = 3`).
+    pub have_ttl: u32,
+    /// Minimum non-related gossip peers (`D_LAZY = 6`).
+    pub d_lazy: usize,
+    /// Fraction of non-related eligible peers sampled for gossip
+    /// (`GOSSIP_FACTOR = 0.25`).
+    pub gossip_factor: f64,
+    /// Adapt outbound offers to live connection status
+    /// (`SeacastNode::set_link_slow`): cap coded-group offers to slow links at
+    /// write time to `slow_offer_pct` of `N`.
+    pub link_adaptive: bool,
+}
+
+impl Default for AvailabilityParams {
+    fn default() -> Self {
+        Self {
+            announce_extra: AnnounceWidth::Sample,
+            source_offers: SourceOffers::Ack,
+            offer_peers: usize::MAX,
+            merge_holdings: false,
+            slow_offer_pct: 50,
+            have_ttl: 3,
+            d_lazy: 6,
+            gossip_factor: 0.25,
+            link_adaptive: false,
+        }
+    }
+}
+
+/// Per-type offer handling, request scheduling, retry, promise, parking and
+/// serving settings.
+#[derive(Debug, Clone, Copy)]
+pub struct PullParams {
     /// Seconds from `known_at[g]` before asking against offers (`START_DELAY`,
     /// `[D8]`, `R7`).
     pub start_delay: f64,
@@ -305,9 +458,6 @@ pub struct TypeParams {
     pub ask_window: f64,
     /// Retry slack added to `IWANT_WINDOW` (`RETRY_SLACK = 0.005s`, `[c5]`).
     pub retry_slack: f64,
-    /// Seconds after a PRUNE this node receives during which it does not graft
-    /// that peer again for the relation the PRUNE named (`PRUNE_BACKOFF`).
-    pub prune_backoff: f64,
     /// Seconds a sampler waits for a standing `Want` before retrying another
     /// peer (`SAMPLE_RETRY`, §4.10).
     pub sample_retry: f64,
@@ -320,66 +470,10 @@ pub struct TypeParams {
     /// Routed requests passed on per asking peer and type between two calls of
     /// `SeacastNode::reset_period` (`FORWARD_LIMIT`, §4.5, X6).
     pub forward_limit: usize,
-    /// Maximum `(family, colour)` relation pairs per link for this type, in
-    /// any state (`MAX_RELATIONS`, `seacast.md` §4.1, §6.3).
-    pub max_relations: usize,
     /// Seconds an offer's promise runs before a broken one parks the peer for
     /// the group (`PROMISE = 0.400s`, `[c5]`; per object type,
     /// `seacast.md` §6.3).
     pub promise: f64,
-    /// Optional IncrementalDAS repair sampling steps `[(S_1, L_1), (S_2, L_2),
-    /// ...]` (`REPAIR_SAMPLE`, `R5`).
-    pub repair_sample: Option<Vec<(usize, usize)>>,
-    /// Wait time in seconds before judging each repair sample step
-    /// (`SAMPLE_WAIT`, `R5`).
-    pub sample_wait: f64,
-    /// Whether lost repair sample cells are re-asked from another custodian
-    /// (`REPAIR_REASK`, `R5`).
-    pub repair_reask: bool,
-    /// Optional fraud-proof evidence object type (`EVIDENCE`, `[D6]`).
-    pub evidence: Option<TypeId>,
-    /// Base push degree (`R = 2` with erasure coding, `3` uncoded).
-    pub r: usize,
-    /// Fast uplink push degree (`R_FAST = 6`, `[c17]`).
-    pub r_fast: usize,
-    /// When a source offers its chunks (`SOURCE_OFFERS`).
-    pub source_offers: SourceOffers,
-    /// The most peers a chunk is offered to as it is forwarded, and a group
-    /// as it is published, sampled when there are more. Heartbeat gossip and
-    /// rebuilt chunks are not bounded by it. Not in the specification.
-    pub offer_peers: usize,
-    /// `[P4]`: Merge source holdings still waiting in the urgent queue
-    /// (`MERGE_HOLDINGS`, §4.2).
-    pub merge_holdings: bool,
-    /// Proof guard grace period in seconds (`GUARD_GRACE = 0.200s`, `[c16]`).
-    pub guard_grace: f64,
-    /// Projection fan-in factor (`FAN_IN = 2`, `[c12]`).
-    pub fan_in: u32,
-    /// A chunk is written to a peer once, pushed or served: a second write
-    /// of it is dropped at the write (`sent_to`). Off, a chunk pushed to a
-    /// peer is also served to it. Not in the specification.
-    pub send_once: bool,
-    /// The node follows what the host tells of its links
-    /// (`SeacastNode::set_link_slow`) for this type. A chunk is pushed to
-    /// the peers on links not slow, up to `r_fast` of them, before any on a
-    /// slow link, and to `r` peers at the least. A peer on a slow link is
-    /// offered no more of a coded group than `slow_offer_pct`, and is asked
-    /// for no more than the node lacks to `slow_ask_pct`. Off, links are not
-    /// told apart.
-    pub link_adaptive: bool,
-    /// The share of a coded group's `N`, in percent, a peer on a slow link
-    /// is pushed up to, counting what it is known to hold; past it the
-    /// chunk is offered. 100 is no bound.
-    pub slow_push_pct: u8,
-    /// As `slow_push_pct`, of a peer on a link that is not slow. 50 is `K`
-    /// for a group with as much parity as data: the peer is pushed what it
-    /// needs to decode and no more, and the chunks past it go to the peers
-    /// that are not full, the slow links' among them. 100 is no bound.
-    pub fast_push_pct: u8,
-    /// The share of a coded group's `N`, in percent, a peer on a slow link
-    /// is offered up to, counting what it is known to hold. 50 is `K` for a
-    /// group with as much parity as data.
-    pub slow_offer_pct: u8,
     /// The share of a coded group's `N`, in percent, the node holds or asks
     /// for before it asks a slow link for no more. Before the group's first
     /// chunk, the share of what the peer offers.
@@ -405,25 +499,6 @@ pub struct TypeParams {
     pub park_ttl: f64,
     /// Offer lifetime in seconds (`OFFER_TTL = 30.0s`, §8.1).
     pub offer_ttl: f64,
-    /// Group active lifetime in seconds after last chunk or completion
-    /// (`GROUP_TTL`).
-    pub group_ttl: f64,
-    /// Seconds an expired group's tombstone is kept: what the group's id is
-    /// refused for.
-    pub tombstone_ttl: f64,
-    /// Heartbeat period in seconds (`HEARTBEAT = 0.700s`). The types whose
-    /// heartbeat is due run at one firing of the node's one heartbeat timer
-    /// (`SeacastNode::heartbeat_delay`). To the nanosecond.
-    pub heartbeat: f64,
-    /// Holding entry lifetime in heartbeats (`HAVE_TTL = 3`).
-    pub have_ttl: u32,
-    /// Push entry lifetime in heartbeats (`PUSH_TTL = 6`).
-    pub push_ttl: u32,
-    /// Minimum non-related gossip peers (`D_LAZY = 6`).
-    pub d_lazy: usize,
-    /// Fraction of non-related eligible peers sampled for gossip
-    /// (`GOSSIP_FACTOR = 0.25`).
-    pub gossip_factor: f64,
     /// Maximum answers served per chunk ID per peer (`GOSSIP_RETRANSMISSION =
     /// 3`).
     pub gossip_retransmission: usize,
@@ -437,81 +512,86 @@ pub struct TypeParams {
     /// its groups, excluding answers on our own written offers and claim
     /// probes (`SERVE_BUDGET`, `seacast.md` §4.5, §6.3).
     pub max_served_per_heartbeat: usize,
-    /// Most indices a group of this type has, before its count is known: a
-    /// WANT's index bound (`MAX_INDICES`, `seacast.md` §4.5) and
-    /// [`CapacityConfig::size_for`]'s.
-    pub max_indices: u32,
-    /// Most groups of this type the domain takes in one of its slots. Not in
-    /// the specification: read by [`CapacityConfig::size_for`] only.
-    pub max_groups_per_slot: u32,
+    /// Adapt asks to live connection status (`SeacastNode::set_link_slow`):
+    /// stop asking a slow link once held plus open asks reach `slow_ask_pct`
+    /// of `N` (or of the peer's offer before the first chunk).
+    pub link_adaptive: bool,
 }
 
-impl Default for TypeParams {
-    /// Tier 4 parameters (`seacast.md` §6.1).
+impl Default for PullParams {
     fn default() -> Self {
         Self {
-            m: 1,
-            f_lo: 6,
-            f_hi: 12,
-            d_out: 8,
-            d_out_fast: 8,
-            d_out_max: 12,
-            symmetric: false,
-            host_relations: false,
-            cover_high: 1,
-            announce_extra: AnnounceWidth::Sample,
-            eager: true,
-            push_phase: f64::INFINITY,
-            repair_budget: false,
-            defer_window: 1.0,
             start_delay: 0.0,
             serve_limit: usize::MAX,
             ask_limit: usize::MAX,
             ask_window: 0.200,
             retry_slack: 0.005,
-            prune_backoff: 12.0,
             sample_retry: 2.0,
             sample_retry2: 0.5,
             route_hops: 1,
             forward_limit: 1,
-            max_relations: 256,
             promise: 0.400,
-            repair_sample: None,
-            sample_wait: 0.0,
-            repair_reask: false,
-            evidence: None,
-            r: 2,
-            r_fast: 6,
-            source_offers: SourceOffers::Ack,
-            offer_peers: usize::MAX,
-            merge_holdings: false,
-            guard_grace: 0.200,
-            fan_in: 2,
-            send_once: false,
-            link_adaptive: false,
-            slow_push_pct: 100,
-            fast_push_pct: 100,
-            slow_offer_pct: 50,
             slow_ask_pct: 50,
             cap_asks: false,
             refill_asks: false,
             rarest_asks: false,
             park_ttl: 30.0,
             offer_ttl: 30.0,
-            group_ttl: 30.0,
-            tombstone_ttl: 30.0,
-            heartbeat: HEARTBEAT,
-            have_ttl: 3,
-            push_ttl: 6,
-            d_lazy: 6,
-            gossip_factor: 0.25,
             gossip_retransmission: 3,
             max_ihave_messages: 128,
             max_ihave_length: 2 * crate::bitmap::MAX_BITMAP_BITS,
             max_served_per_heartbeat: 2 * crate::bitmap::MAX_BITMAP_BITS,
-            max_indices: crate::bitmap::MAX_BITMAP_BITS as u32,
-            max_groups_per_slot: 4,
+            link_adaptive: false,
         }
+    }
+}
+
+/// Per-type claim deferral, IncrementalDAS repair sampling and evidence
+/// settings.
+#[derive(Debug, Clone)]
+pub struct RepairParams {
+    /// How long a peer's `claim_all` defers our own later decode duty
+    /// (`DEFER_WINDOW`, `R5`, `[D4]`).
+    pub defer_window: f64,
+    /// Optional IncrementalDAS repair sampling steps `[(S_1, L_1), (S_2, L_2),
+    /// ...]` (`REPAIR_SAMPLE`, `R5`).
+    pub repair_sample: Option<Vec<(usize, usize)>>,
+    /// Wait time in seconds before judging each repair sample step
+    /// (`SAMPLE_WAIT`, `R5`).
+    pub sample_wait: f64,
+    /// Whether lost repair sample cells are re-asked from another custodian
+    /// (`REPAIR_REASK`, `R5`).
+    pub repair_reask: bool,
+    /// Optional fraud-proof evidence object type (`EVIDENCE`, `[D6]`).
+    pub evidence: Option<TypeId>,
+}
+
+impl Default for RepairParams {
+    fn default() -> Self {
+        Self {
+            defer_window: 1.0,
+            repair_sample: None,
+            sample_wait: 0.0,
+            repair_reask: false,
+            evidence: None,
+        }
+    }
+}
+
+/// Per-type active group and tombstone lifetime settings.
+#[derive(Debug, Clone, Copy)]
+pub struct RetentionParams {
+    /// Group active lifetime in seconds after last chunk or completion
+    /// (`GROUP_TTL`).
+    pub group_ttl: f64,
+    /// Seconds an expired group's tombstone is kept: what the group's id is
+    /// refused for.
+    pub tombstone_ttl: f64,
+}
+
+impl Default for RetentionParams {
+    fn default() -> Self {
+        Self { group_ttl: 30.0, tombstone_ttl: 30.0 }
     }
 }
 
@@ -577,11 +657,6 @@ pub struct NodeConfig {
     pub window_enabled: bool,
     /// Card 15: Paced heartbeat gossip (`PACED`).
     pub paced_gossip: bool,
-    /// The node pushes nothing, at publish, forward or rebuild, whatever its
-    /// types' `eager`: every chunk is offered. Its peers push to it as to
-    /// any other. Not in the specification.
-    #[cfg(feature = "pull-only")]
-    pub pull_only: bool,
     /// Card 16: Furthest-behind-first target selection with proof guard.
     pub card16_enabled: bool,
     /// Card 17: Fast uplink class uses `R_FAST`.
@@ -700,15 +775,42 @@ impl CapacityConfig {
 }
 
 impl TypeParams {
-    /// A type disseminated as EIP-8529 recommends: every peer on the type's
-    /// topic is in its relation, which the host keeps. A group's source
-    /// pushes a chunk to `PUSH_PEERS = 2` peers whatever their links, and
-    /// tells every peer what it holds at publish; no other node pushes
-    /// (`PUSH_PHASE = 0`), so a peer of a coded group is pushed to as one
-    /// with no second sender (`fan_in`). An index is asked for as soon as
-    /// it is offered (`REQUEST_DELAY = 0`), the rarest first, one of a
-    /// group of a peer at a time (`MAX_REQUESTS_PER_PEER = 1`), and the
-    /// next as a chunk comes. It is asked of another peer after
+    /// Tier 4 parameters (`seacast.md` §6.1).
+    pub fn seacast() -> Self {
+        Self {
+            relations: RelationParams::default(),
+            push: PushParams::default(),
+            availability: AvailabilityParams::default(),
+            pull: PullParams::default(),
+            repair: RepairParams::default(),
+            retention: RetentionParams::default(),
+            send_once: false,
+            heartbeat: HEARTBEAT,
+            max_indices: crate::bitmap::MAX_BITMAP_BITS as u32,
+            max_groups_per_slot: 4,
+        }
+    }
+
+    /// SEACAST with unsolicited chunk sends disabled for this type.
+    pub fn pull_only() -> Self {
+        let mut params = Self::seacast();
+        params.push.eager = false;
+        params
+    }
+
+    /// Enable or disable all of the SEACAST link adaptation rules.
+    pub fn set_link_adaptive(&mut self, enabled: bool) {
+        self.push.link_adaptive = enabled;
+        self.availability.link_adaptive = enabled;
+        self.pull.link_adaptive = enabled;
+    }
+
+    /// WOOF dissemination with a 250 ms relay push phase and a 50 ms
+    /// request delay. The host keeps the topic's relation. The source
+    /// announces its chunks at publish and source, relay and rebuilt pushes
+    /// use `PUSH_PEERS = 2`. Pull asks rarest-first, requests one index per
+    /// peer and group (`MAX_REQUESTS_PER_PEER = 1`), and takes up another as a
+    /// chunk comes. It asks another peer after
     /// `REQUEST_TIMEOUT` and `REQUEST_TIMEOUT_PER_BYTE` for each of
     /// `chunk_bytes`, the type's largest chunk; a peer that does not answer is
     /// asked again like any other. A chunk asked for is served at once, and
@@ -717,33 +819,44 @@ impl TypeParams {
     /// and group counts stay the host's to set.
     pub fn woof(chunk_bytes: usize) -> Self {
         let ask_window = 0.500 + 16e-6 * chunk_bytes as f64;
-        Self {
-            host_relations: true,
-            announce_extra: AnnounceWidth::AllJoined,
-            eager: true,
-            push_phase: 0.0,
-            r: 2,
-            r_fast: 2,
-            // Only the source pushes: a peer has no second sender to count on.
-            fan_in: 1,
-            send_once: true,
-            link_adaptive: false,
-            source_offers: SourceOffers::Publish,
-            start_delay: 0.0,
-            serve_limit: usize::MAX,
-            ask_limit: 1,
-            ask_window,
-            refill_asks: true,
-            rarest_asks: true,
-            // A peer that does not answer within the window is not parked.
-            promise: ask_window,
-            park_ttl: 0.0,
-            gossip_retransmission: 1,
-            max_ihave_messages: usize::MAX,
-            max_ihave_length: usize::MAX,
-            max_served_per_heartbeat: usize::MAX,
-            ..Self::default()
-        }
+        // Pin WOOF's rules explicitly so defaults in `seacast()` cannot drift it.
+        let mut params = Self::seacast();
+        params.relations.host_relations = true;
+        params.set_link_adaptive(false);
+        params.push.eager = true;
+        params.push.push_phase = 0.250;
+        params.push.repair_budget = true;
+        params.push.r = 2;
+        params.push.r_fast = 2;
+        // Count only this sender's unconfirmed pushes in the projection.
+        params.push.fan_in = 1;
+        params.availability.announce_extra = AnnounceWidth::AllJoined;
+        params.availability.source_offers = SourceOffers::Publish;
+        params.pull.start_delay = 0.050;
+        params.pull.serve_limit = usize::MAX;
+        params.pull.ask_limit = 1;
+        params.pull.ask_window = ask_window;
+        params.pull.refill_asks = true;
+        params.pull.rarest_asks = true;
+        // A peer that does not answer within the window is not parked.
+        params.pull.promise = ask_window;
+        params.pull.park_ttl = 0.0;
+        params.pull.gossip_retransmission = 1;
+        params.pull.max_ihave_messages = usize::MAX;
+        params.pull.max_ihave_length = usize::MAX;
+        params.pull.max_served_per_heartbeat = usize::MAX;
+        params.send_once = true;
+        params
+    }
+
+    /// WOOF with unsolicited chunk sends disabled, including at publish.
+    /// Offers are eligible for requests immediately.
+    pub fn woof_pull_only(chunk_bytes: usize) -> Self {
+        let mut params = Self::woof(chunk_bytes);
+        params.push.eager = false;
+        params.push.push_phase = 0.0;
+        params.pull.start_delay = 0.0;
+        params
     }
 }
 
@@ -771,8 +884,6 @@ impl Default for NodeConfig {
             project_enabled: true,
             window_enabled: true,
             paced_gossip: true,
-            #[cfg(feature = "pull-only")]
-            pull_only: false,
             card16_enabled: true,
             card17_enabled: true,
             card13_enabled: true,
@@ -788,9 +899,9 @@ impl NodeConfig {
     #[inline]
     pub fn r_node(&self, prm: &TypeParams) -> usize {
         if self.card17_enabled && self.uplink_bps >= self.fast_uplink_bps {
-            prm.r_fast
+            prm.push.r_fast
         } else {
-            prm.r
+            prm.push.r
         }
     }
 
@@ -814,7 +925,7 @@ impl NodeConfig {
     /// ask_scale()`, `seacast.md` §4.13).
     #[inline]
     pub fn ask_window(&self, prm: &TypeParams) -> f64 {
-        prm.ask_window * self.ask_scale()
+        prm.pull.ask_window * self.ask_scale()
     }
 
     /// Node-wide congestion window in slots (`W` in `seacast-lite.md` §7.1

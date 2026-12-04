@@ -5,8 +5,9 @@
 //!
 //! ## Design Principles
 //! - **Separation of concerns**: Each protocol subsystem lives in its own
-//!   focused module ([`node`], [`relations`], [`groups`], [`push`], [`pull`],
-//!   [`repair`], [`gossip`], [`window`]).
+//!   focused module ([`node`], [`relations`], [`groups`], [`push`],
+//!   [`availability`], [`pull`], [`repair`], [`gossip`], [`retention`],
+//!   [`window`]).
 //! - **No side effects / Pluggable external resources**: I/O, timers,
 //!   randomness, buffer allocation, deferred chunk reservations, and object
 //!   verification/decoding are strictly decoupled behind traits in [`traits`].
@@ -15,6 +16,7 @@
 //!   `PreallocSet`, `PreallocDeque`, `PreallocVec` in [`collections`]) or
 //!   stack-allocated (`Bitmap` in [`bitmap`], `InlineVec` in [`collections`]).
 
+pub mod availability;
 pub mod bitmap;
 pub mod collections;
 pub mod gossip;
@@ -27,6 +29,7 @@ pub mod push;
 pub mod queue;
 pub mod relations;
 pub mod repair;
+pub mod retention;
 pub mod state;
 pub mod traits;
 pub mod types;
@@ -52,9 +55,10 @@ pub use traits::{
     PenaltyReason, Policy, RngSource, RuntimeEnv, SplitMix64, TimerEvent, TypeCodec,
 };
 pub use types::{
-    AnnounceWidth, Ask, Bytes32, CapacityConfig, ChunkId, Colour, Direction, Duty, FamilyId,
-    ForkDigest, GenerationPeerId, GroupId, GroupState, HaveEntry, InterestKind, LinkFloor,
-    NodeConfig, NodeId, PeerId, PushEntry, RepairVerdict, Shape, SourceOffers, Timestamp, TypeId,
+    AnnounceWidth, Ask, AvailabilityParams, Bytes32, CapacityConfig, ChunkId, Colour, Direction,
+    Duty, FamilyId, ForkDigest, GenerationPeerId, GroupId, GroupState, HaveEntry, InterestKind,
+    LinkFloor, NodeConfig, NodeId, PeerId, PullParams, PushEntry, PushParams, RelationParams,
+    RepairParams, RepairVerdict, RetentionParams, Shape, SourceOffers, Timestamp, TypeId,
     TypeParams, UplinkClass, ValidationResult,
 };
 
@@ -318,7 +322,7 @@ mod tests {
         while let DispatchOutcome::Send(_) = node.next_to_send(2, &mut env, &catalog) {}
 
         // 5. Heartbeat and pace tick, with a group held for the heartbeat
-        node.held_groups.insert(GroupId::new(TYPE, [8u8; 32], 0));
+        node.pull.held_groups.insert(GroupId::new(TYPE, [8u8; 32], 0));
         node.on_timer(TimerEvent::Heartbeat, &mut env, &mut catalog, &mut rng, &mut defer_store);
         node.on_timer(TimerEvent::PaceTick, &mut env, &mut catalog, &mut rng, &mut defer_store);
 

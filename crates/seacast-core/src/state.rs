@@ -462,7 +462,7 @@ pub struct Group {
     /// may then be asked for.
     pub claimed_all: bool,
     pub known_at: Option<Timestamp>,
-    /// When the first chunk of the group was stored (`TypeParams::push_phase`).
+    /// When the first chunk of the group was stored (`PushParams::push_phase`).
     pub first_chunk: Option<Timestamp>,
     pub last_activity: Option<Timestamp>,
     // Claims, deferral, probe and repair sampling (`seacast.md` §3, §4.6)
@@ -879,7 +879,7 @@ struct Pair {
     have_ttl: u32,
     push_ttl: u32,
     served: u32,
-    /// The asks open of the peer for the group (`TypeParams::ask_limit`).
+    /// The asks open of the peer for the group (`PullParams::ask_limit`).
     asks: u16,
     first_push: Timestamp,
     offer_at: Timestamp,

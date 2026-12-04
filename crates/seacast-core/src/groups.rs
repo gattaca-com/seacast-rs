@@ -15,6 +15,82 @@ use crate::{
 };
 
 impl<B: ChunkBuffer> SeacastNode<B> {
+    /// Publishes a group as its source (`seacast.md` §4.7 `publish`, `[c2,
+    /// c13, P4]`) with zero heap allocation.
+    pub fn publish<E, C, R>(
+        &mut self,
+        group: GroupId,
+        shape: Shape,
+        shards: &[ChunkMsg<B>],
+        env: &mut E,
+        catalog: &C,
+        rng: &mut R,
+    ) where
+        E: RuntimeEnv<B>,
+        C: ObjectCatalog<B>,
+        R: RngSource,
+    {
+        if self.expired(&group) {
+            return;
+        }
+        let now = env.now();
+        let t = group.type_id;
+        let n = shape.n;
+        if !self.groups.open(group, t) {
+            return;
+        }
+        let deadline = shards.first().and_then(|f| catalog.deadline(&group, catalog.context(f)));
+        let rec = self.groups.rec(group);
+        rec.hdr = Some(shape);
+        rec.authentic = true;
+        rec.deadline = deadline;
+        rec.known_at.get_or_insert(now);
+        // A place that ran out goes before its group opens (§4.5).
+        self.release_wanted_groups(now);
+        self.release_wanted_group(&group);
+        self.release_named_group(&group);
+        self.drop_beyond(group, n);
+        self.drop_wants_beyond(group, n);
+        self.groups.put_bits(group, GroupBits::Interest, catalog.own_interest(&group));
+
+        // A chunk a full table refuses is not claimed.
+        let mut stored = Bitmap::new();
+        for f in shards {
+            if !self.store_chunk(group, f.index, f.clone(), now) {
+                continue;
+            }
+            stored.set(f.index);
+            self.seen_ids.insert(f.cached_id);
+            self.put_gossip(f, catalog);
+        }
+        self.groups.put_bits(group, GroupBits::Mine, stored);
+        self.groups.rec(group).state.replace(GroupState::Complete);
+        self.groups.rec(group).stop_pull.replace(true);
+        // Standing WANTs that arrived ahead of publish are answered now (`seacast.md`
+        // §4.7).
+        for f in shards {
+            self.serve_standing(group, f.index, env, catalog);
+        }
+        // A pull-only type's source pushes nothing, so no acknowledgement can come:
+        // its holding names every chunk, and every chunk is offered now
+        // (`offer_at_publish`).
+        if !self.eager(t, catalog) {
+            self.groups.put_bits(group, GroupBits::Origin, Bitmap::all_bits(n));
+            self.for_each(self.suppression_scope(&group, catalog), |node, q| {
+                node.send_have(q, group, env, catalog);
+            });
+            self.offer_from_source(group, n, env, catalog, rng);
+            return;
+        }
+        self.push_published(group, n, now, env, catalog, rng);
+        // The pool's peers not chosen for a chunk are offered it at its
+        // acknowledgement (`origin_acked`), or now (`SOURCE_OFFERS = PUBLISH`).
+        if catalog.params(group.type_id).availability.source_offers == crate::SourceOffers::Publish
+        {
+            self.offer_from_source(group, n, env, catalog, rng);
+        }
+    }
+
     /// Handles an arriving chunk from `peer` (`seacast.md` §4.2 `on_chunk`,
     /// `seacast-lite.md` §4.2).
     pub fn on_chunk<E, C, R, D>(
@@ -52,7 +128,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 // verified: it answers the probe at the verdict (§4.6, R5).
                 let probed = catalog.project(&chunk).iter().any(|&(g, i)| {
                     let a = Ask::new(g, i);
-                    self.probe_asks.contains(&a) && self.promises.contains(a, peer)
+                    self.probe_asks.contains(&a) && self.pull.promises.contains(a, peer)
                 });
                 if probed {
                     self.verifying_claimant.insert(mid, self.slots.stamp(peer));
@@ -327,7 +403,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let kept = self.probe_promise(group, index);
         self.close_promises(group, index, None, sender);
         if let Some((claimant, at_bits)) = kept {
-            self.promises.insert(Ask::new(group, index), claimant, at_bits);
+            self.pull.promises.insert(Ask::new(group, index), claimant, at_bits);
         }
         self.serve_standing(group, index, env, catalog);
         self.serve_waiting_probe(group, index, env, catalog);
@@ -442,7 +518,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if !self.admit_group(peer, &chunk.group, prm) {
             return;
         }
-        let group_ttl = prm.group_ttl;
+        let group_ttl = prm.retention.group_ttl;
         self.tie(peer, &chunk, catalog);
         if self.pending.is_full() || self.pending_ids.len() >= self.pending_ids.capacity() {
             return;
@@ -572,7 +648,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 // An index the group does not have is dropped (`seacast-lite.md` §4.2).
                 let count = self.groups.get(&g).and_then(|r| r.hdr.as_ref()).map(|h| h.n);
                 for i in bits.iter().filter(|&i| count.is_none_or(|n| i < n)) {
-                    self.asked_parked.remove(&(g, i), p);
+                    self.pull.asked_parked.remove(&(g, i), p);
                     let held =
                         self.groups.bits(&g, GroupBits::Mine).map(|b| b.has(i)).unwrap_or(false);
                     if !held && self.is_linked(p, g.type_id) {
@@ -810,8 +886,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         self.groups.rec(group).state.replace(GroupState::Invalid);
         self.groups.rec(group).stop_pull.replace(true);
         self.sends.cancel_group(&group);
-        self.gossip_history.remove_group(&group);
-        self.discard_paced(&group);
+        self.availability.remove_group(&group);
         self.close_promises_of_group(&group);
     }
 
@@ -840,73 +915,20 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             }
         }
         self.expiring.insert(group);
-        self.expire_due(env.now(), catalog);
+        self.retire_groups(env.now(), catalog);
     }
 
-    /// Ends the active lifetime of every group past it (`seacast-lite.md`
-    /// §8.1): a group `GROUP_TTL` after its last chunk or its completion
-    /// leaves a tombstone and nothing else; a deferred chunk goes
-    /// `GROUP_TTL` after it arrived; a tombstone goes after its own time. A
-    /// group the domain gave a deadline goes at it if that is sooner, as do
-    /// its deferred chunks, and its tombstone is kept until it.
-    pub(crate) fn expire_groups<E, C, D>(
-        &mut self,
-        env: &mut E,
-        catalog: &C,
-        deferred_store: &mut D,
-    ) where
-        E: RuntimeEnv<B>,
-        C: ObjectCatalog<B>,
-        D: DeferredStore<B>,
-    {
-        let now = env.now();
-        let mut at = 0;
-        while at < self.pending.len() {
-            if now > self.pending[at].0 {
-                let (_, peer, chunk) = self.pending.remove(at);
-                self.pending_ids.remove(&chunk.cached_id);
-                deferred_store.release(peer, &chunk);
-            } else {
-                at += 1;
-            }
-        }
-
-        // A record nothing has stamped yet counts from now.
-        for (_, rec) in self.groups.iter_mut() {
-            if rec.known_at.is_none() && rec.last_activity.is_none() {
-                rec.known_at = Some(now);
-            }
-        }
-        // Every group due is ended together: each table is walked once a heartbeat, not
-        // once a group.
-        loop {
-            for (&group, rec) in self.groups.iter() {
-                let active = rec.last_activity.or(rec.known_at).unwrap_or(now);
-                let ttl = catalog.params(group.type_id).group_ttl;
-                if now - active > ttl || rec.deadline.is_some_and(|at| now > at) {
-                    self.expiring.insert(group);
-                }
-            }
-            if self.expiring.is_empty() {
-                break;
-            }
-            self.expire_due(now, catalog);
-        }
-
-        self.tombstones.retain(|_, &mut until| now <= until);
-    }
-
-    /// Removes everything kept of the groups in `expiring` but their
-    /// tombstones.
-    fn expire_due<C>(&mut self, now: Timestamp, catalog: &C)
+    /// Removes everything kept of the groups in `expiring` across all
+    /// mechanisms, leaving only their tombstones.
+    pub(crate) fn retire_groups<C>(&mut self, now: Timestamp, catalog: &C)
     where
         C: ObjectCatalog<B>,
     {
         let dead = core::mem::replace(&mut self.expiring, crate::PreallocSet::with_capacity(0));
         for &group in dead.iter() {
             let deadline = self.groups.remove(&group).and_then(|rec| rec.deadline);
-            let ttl = catalog.params(group.type_id).tombstone_ttl;
-            self.tombstones.insert(group, deadline.unwrap_or(now + ttl));
+            let retention = &catalog.params(group.type_id).retention;
+            self.tombstones.insert(group, retention.tombstone_until(now, deadline));
         }
         let gone = |of: &GroupId| dead.contains(of);
         let gone_id = |id: &crate::ChunkId| dead.contains(&GroupId::of_chunk_id(id));
@@ -917,37 +939,14 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         self.seen_ids.retain(|id| !gone_id(id));
         self.verifying.retain(|id| !gone_id(id));
         self.verifying_claimant.retain(|id, _| !gone_id(id));
-        self.serve_count.retain(|(_, id), _| !gone_id(id));
         self.unwanted.retain(|(_, id)| !gone_id(id));
 
         self.pairs.retain(|(_, of)| !gone(of));
-        self.kept_parks.retain(|(_, of), _| !gone(of));
         self.holders.retain_keys(|(of, _)| !gone(of));
-        self.standing.retain_keys(|(of, _)| !gone(of));
-        self.routed_standing.retain_keys(|(of, _)| !gone(of));
         self.claims.retain_keys(|of| !gone(of));
 
-        // The pull state: offers with their announcers' counts, then what hangs off an
-        // ask.
-        let slots = &mut self.slots;
-        self.offers.retain(|ask, announcers| {
-            if !gone(&ask.group) {
-                return true;
-            }
-            for &p in announcers.iter() {
-                if let Some(slot) = slots.get_mut(p) {
-                    slot.listed_count = slot.listed_count.saturating_sub(1);
-                }
-            }
-            false
-        });
-        self.tried.retain(|ask, _, _| !gone(&ask.group));
-        self.asked_at.retain(|ask, _| !gone(&ask.group));
-        self.promises.retain(|ask, _, _| !gone(&ask.group));
-        self.asked_parked.retain_keys(|(of, _)| !gone(of));
-        self.last_resort_armed.retain(|(of, _)| !gone(of));
-        self.retry_armed.retain(|ask| !gone(&ask.group));
-        self.held_back.retain(|(of, _), _| !gone(of));
+        self.pull.remove_groups(&mut self.slots, gone);
+        self.push.remove_groups(gone);
         self.tied.retain(|(_, of), _| !gone(of));
         self.reindex_ties();
         let slots = &mut self.slots;
@@ -959,21 +958,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             }
             !gone(of)
         });
-        let slots = &mut self.slots;
-        self.wanted_groups.retain(|&(peer, ref of), _| {
-            if gone(of) {
-                if let Some(slot) = slots.get_mut(peer) {
-                    slot.wanted_count = slot.wanted_count.saturating_sub(1);
-                }
-            }
-            !gone(of)
-        });
 
         self.probe_asks.retain(|ask| !gone(&ask.group));
         self.probe_answers.retain(|(_, of, _)| !gone(of));
         self.probe_waiting.retain_keys(|(of, _)| !gone(of));
         self.probe_waiting_of.retain(|(_, of), _| !gone(of));
-        self.plan_refused.retain(|(_, of, _)| !gone(of));
         self.rsample_asked.retain(|(of, _, _)| !gone(of));
         self.rsamples.retain(|of, _| !gone(of));
 
@@ -981,19 +970,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // still leave.
         for g in dead.iter() {
             self.sends.cancel_group(g);
-            self.gossip_history.remove_group(g);
-            self.discard_paced(g);
+            self.availability.remove_group(g);
         }
         let mut dead = dead;
         dead.clear();
         self.expiring = dead;
-    }
-
-    pub(crate) fn discard_paced(&mut self, group: &GroupId) {
-        for idx in 0..self.pace_queue.len() {
-            if let Some((_, items, ..)) = self.pace_queue.get_mut(idx) {
-                items.retain(|(g, _)| g != group);
-            }
-        }
     }
 }

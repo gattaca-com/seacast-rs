@@ -10,7 +10,7 @@
 //! The wire has no JOIN, GRAFT or PRUNE: a peer's stream of the topic, which
 //! opens with its `TopicSubscription`, is its JOIN and its GRAFT, and the
 //! stream's end is its leaving. The type's relations are then the host's
-//! (`TypeParams::host_relations`): when a peer's subscription is read the
+//! (`RelationParams::host_relations`): when a peer's subscription is read the
 //! host calls `on_join` and `relation_added`, when its stream ends
 //! `on_leave`, and where the node writes its own JOIN the host opens its
 //! stream. A HAVE's flags and a WANT's `standing`, `hops` and `probe` are

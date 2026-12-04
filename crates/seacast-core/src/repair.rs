@@ -37,7 +37,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if !self.admit_group(peer, &h.group, prm) {
             return;
         }
-        let have_ttl = prm.have_ttl;
+        let have_ttl = prm.availability.have_ttl;
         let mut e = self.pairs.peer_has(&(peer, h.group)).unwrap_or_default();
         let newly = h.bits.and_not(&e.bits);
         e.bits |= &h.bits;
@@ -85,7 +85,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let ours = rec.deferred == Some(true) && rec.probe == Some(index);
         if ours && rec.probed == Some(sender) && rec.probe_ok.is_none() {
             self.settle_probe(group, Some(true));
-            self.promises.remove(Ask::new(group, index), sender);
+            self.pull.promises.remove(Ask::new(group, index), sender);
         }
     }
 
@@ -111,7 +111,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return None;
         }
         let claimant = rec.probed?;
-        Some((claimant, self.promises.get(Ask::new(group, index), claimant)?))
+        Some((claimant, self.pull.promises.get(Ask::new(group, index), claimant)?))
     }
 
     /// Whether `want`'s ask of `index` to `peer` is our probe of it, not yet
@@ -219,11 +219,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         R: RngSource,
     {
         let t = group.type_id;
-        let Some(ref steps_ref) = catalog.params(t).repair_sample else {
+        let Some(ref steps_ref) = catalog.params(t).repair.repair_sample else {
             return RepairVerdict::Repaired;
         };
         let steps = InlineVec::<(usize, usize), 8>::from_slice(steps_ref);
-        let repair_reask = catalog.params(t).repair_reask;
+        let repair_reask = catalog.params(t).repair.repair_reask;
         let k = self.groups.get(&group).and_then(|r| r.rsample_step.as_ref()).copied().unwrap_or(0);
         if k > 0 {
             let recv = self.groups.bits(&group, GroupBits::Received).unwrap_or(Bitmap::EMPTY);
@@ -391,10 +391,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             catalog.wants_family(t, fam) &&
             !self.owed_missing(&group, catalog)
         {
-            if catalog.params(t).repair_sample.is_none() {
+            if catalog.params(t).repair.repair_sample.is_none() {
                 return;
             }
-            let sample_wait = catalog.params(t).sample_wait;
+            let sample_wait = catalog.params(t).repair.sample_wait;
             match self.repair_verdict(group, env, catalog, rng) {
                 RepairVerdict::Repaired => return,
                 RepairVerdict::Asked => {
@@ -412,7 +412,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.known_in_scope(&group, catalog) | self.known_across(&group, catalog);
             if combined.popcount() >= n {
                 self.groups.rec(group).waited.replace(true);
-                let defer_win = catalog.params(t).defer_window;
+                let defer_win = catalog.params(t).repair.defer_window;
                 self.arm(group, env.now() + defer_win, env);
                 return;
             }
@@ -493,7 +493,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         };
         let a = Ask::new(group, probe_idx);
         let now = env.now();
-        let defer_win = catalog.params(t).defer_window;
+        let defer_win = catalog.params(t).repair.defer_window;
         let duty_at = self
             .groups
             .get(&group)
@@ -503,7 +503,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // No probe without its promise. A probe that cannot be sent has no
         // verdict, and our own repair is reconsidered at the duty's own time
         // (§4.6).
-        if !self.promises.has_room(a, q) {
+        if !self.pull.promises.has_room(a, q) {
             let rec = self.groups.rec(group);
             rec.deferred.replace(true);
             rec.duty_at = Some(duty_at);
@@ -518,7 +518,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         rec.duty_at = Some(duty_at);
 
         self.add_offer(a, q, now);
-        self.tried.insert(a, q, now);
+        self.pull.tried.insert(a, q, now);
         self.probe_asks.insert(a);
 
         // Its promise starts at its write (`filter_entry`). Refused by a full queue,
@@ -596,7 +596,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             };
             let k = h2.k;
             let prm2 = catalog.params(t2);
-            let repair_budget = prm2.repair_budget;
+            let repair_budget = prm2.push.repair_budget;
             let eager = self.pushes(&g2, env.now(), catalog);
 
             if repair_budget && eager {
@@ -731,7 +731,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return;
         }
         let fam = catalog.family(group);
-        let m = catalog.params(t).m.max(1);
+        let m = catalog.params(t).relations.m.max(1);
         for &q in self.peers.iter() {
             // A peer that takes every index is repaired through the relation
             // only (§6.2, tier 4); one with an interest of its own, a
@@ -827,13 +827,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let (of, hops) = if counts[0] > 0 {
             (0, 0)
         } else if counts[1] > 0 {
-            (1, prm.route_hops)
+            (1, prm.pull.route_hops)
         } else if !first && counts[2] > 0 {
             (2, 0)
         } else if first {
             // Only high custody serves it, or nobody yet: the second phase.
             let retry = TimerEvent::Resample { group, index, peer: None, first };
-            env.schedule_after(prm.sample_retry, retry);
+            env.schedule_after(prm.pull.sample_retry, retry);
             return;
         } else {
             // Nobody left to ask: missing, for the application's verdict.
@@ -849,7 +849,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             env.unreachable(group, missing);
             return;
         }
-        let group_ttl = catalog.params(group.type_id).group_ttl;
+        let group_ttl = catalog.params(group.type_id).retention.group_ttl;
         self.sampled_from.insert((scope, q), now + group_ttl);
         if !first {
             *self.samples_in_flight.entry_or_default(scope) += 1;
@@ -857,7 +857,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // No promise timer: the waits are the WANT's own (§4.5).
         let want = Want { hops, ..Want::standing(group, missing) };
         self.enqueue(q, Queued::from_want(want), false, env);
-        let wait = if first { prm.sample_retry } else { prm.sample_retry2 };
+        let wait = if first { prm.pull.sample_retry } else { prm.pull.sample_retry2 };
         let peer = Some(self.slots.stamp(q));
         env.schedule_after(wait, TimerEvent::Resample { group, index, peer, first });
     }
@@ -898,7 +898,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             if let Some(q) = peer.and_then(|p| self.slots.resolve(p)) {
                 // It held or should have held it; a first hop may have had no route.
                 let now = env.now();
-                let park_ttl = catalog.params(group.type_id).park_ttl;
+                let park_ttl = catalog.params(group.type_id).pull.park_ttl;
                 self.pairs.set_park((q, group), now + park_ttl);
             }
             self.ask_sample(group, index, false, env, catalog, rng);

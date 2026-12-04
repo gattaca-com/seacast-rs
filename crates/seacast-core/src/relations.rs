@@ -22,7 +22,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // The type id is the peer's: nothing is asked of the catalog, or kept, for a
         // type this node does not run.
         if !catalog.joined_types().contains(&t) ||
-            join.colours != catalog.params(t).m ||
+            join.colours != catalog.params(t).relations.m ||
             join.fork_digest != catalog.our_join(t).fork_digest
         {
             return;
@@ -91,28 +91,28 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         R: RngSource,
     {
         // A node without duty for the type holds no relations (`seacast.md` §1.2).
-        if catalog.our_join(t).duty != Duty::Forward || catalog.params(t).host_relations {
+        if catalog.our_join(t).duty != Duty::Forward || catalog.params(t).relations.host_relations {
             return;
         }
         let now = env.now();
         let prm = catalog.params(t);
-        let (m, f_lo, f_hi) = (prm.m, prm.f_lo, prm.f_hi);
+        let (m, f_lo, f_hi) = (prm.relations.m, prm.relations.f_lo, prm.relations.f_hi);
         let target = match self.config.uplink_class() {
-            UplinkClass::Fast => prm.d_out_fast,
-            _ => prm.d_out,
+            UplinkClass::Fast => prm.relations.d_out_fast,
+            _ => prm.relations.d_out,
         };
 
         for fam in catalog.families_with_duty(t) {
             for c in 0..m {
                 let ins = self.count(self.in_pushers(t, fam, c));
-                if prm.symmetric {
+                if prm.relations.symmetric {
                     // Kept as gossipsub keeps its mesh: below the floor grafted up to `D_OUT`,
                     // at the cap, where `on_graft` refuses, pruned down to it at random.
                     if ins < f_lo {
-                        let n = prm.d_out.saturating_sub(ins);
+                        let n = prm.relations.d_out.saturating_sub(ins);
                         self.graft_candidates(t, fam, c, Direction::Both, n, now, env, catalog);
                     } else if ins >= f_hi {
-                        let n = ins.saturating_sub(prm.d_out);
+                        let n = ins.saturating_sub(prm.relations.d_out);
                         let mut held = std::mem::replace(
                             &mut self.peer_scratch,
                             PreallocVec::with_capacity(0),
@@ -235,12 +235,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     {
         let t = gr.object_type;
         let prm = catalog.params(t);
-        if !self.is_linked(peer, t) || prm.host_relations {
+        if !self.is_linked(peer, t) || prm.relations.host_relations {
             return;
         }
         let (fam, c) = (gr.family, gr.colour);
         // No such colour: not a relation of this type.
-        if c >= prm.m {
+        if c >= prm.relations.m {
             return;
         }
         // Families x colours one link may carry, in any state (`seacast.md`
@@ -251,14 +251,14 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         let key = (peer, t, fam, c);
 
-        if prm.symmetric {
+        if prm.relations.symmetric {
             // One relation both ways: decided as one, one answer.
             let asked_in = self.grafted_in.remove(&key);
             let asked = self.grafted_out.remove(&key) || asked_in;
             let (held_in, held_out) = (self.push_in.contains(&key), self.push_out.contains(&key));
             let held = held_in || held_out;
             let duty = self.join_sent(peer, t).is_some_and(|j| j.duty == Duty::Forward);
-            let room = self.count(self.in_pushers(t, fam, c)) < prm.f_hi &&
+            let room = self.count(self.in_pushers(t, fam, c)) < prm.relations.f_hi &&
                 catalog.wants_family(t, fam) &&
                 duty;
             // A relation the tables cannot keep is refused, and one held one way
@@ -293,7 +293,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 if !asked && !gr.answer {
                     self.answer(peer, &gr, Direction::In, true, env);
                 }
-            } else if self.count(self.in_pushers(t, fam, c)) < prm.f_hi &&
+            } else if self.count(self.in_pushers(t, fam, c)) < prm.relations.f_hi &&
                 catalog.wants_family(t, fam) &&
                 self.push_in.has_room(&key)
             {
@@ -319,7 +319,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     self.answer(peer, &gr, Direction::Out, true, env);
                 }
             } else if has_duty &&
-                self.count(self.out_pushees(t, fam, c)) < prm.d_out_max &&
+                self.count(self.out_pushees(t, fam, c)) < prm.relations.d_out_max &&
                 self.push_out.has_room(&key)
             {
                 if !asked {
@@ -353,12 +353,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         let key = (peer, t, pr.family, pr.colour);
         let prm = catalog.params(t);
-        if prm.host_relations {
+        if prm.relations.host_relations {
             return;
         }
-        let until = env.now() + prm.prune_backoff;
+        let until = env.now() + prm.relations.prune_backoff;
         // A symmetric relation ends both ways.
-        let d = if prm.symmetric { Direction::Both } else { pr.direction };
+        let d = if prm.relations.symmetric { Direction::Both } else { pr.direction };
         // "I stop pushing you", "I will not push you": our "push me" waits.
         if d.includes_out() {
             let held = self.push_in.remove(&key);
@@ -439,7 +439,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             }
         }
         groups.as_mut_slice().sort_unstable();
-        let m = catalog.params(t).m.max(1) as u32;
+        let m = catalog.params(t).relations.m.max(1) as u32;
         for g in groups {
             if self.expired(&g) ||
                 self.groups.get(&g).and_then(|r| r.state.as_ref()) == Some(&GroupState::Invalid)
@@ -480,7 +480,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             PeerSet::Scope(t, fam, m) => {
                 self.linked.word(&t, w) & self.push_in.family_word(t, fam, m, w)
             }
-            PeerSet::Standing(group, index) => self.standing.word(&(group, index), w),
+            PeerSet::Standing(group, index) => self.pull.standing.word(&(group, index), w),
             PeerSet::Claims(group) => self.claims.word(&group, w),
             PeerSet::ProbeWaiting(group, index) => self.probe_waiting.word(&(group, index), w),
             PeerSet::Unrelated(t, fam, m) => {
@@ -646,7 +646,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         {
             return true;
         }
-        let limit = catalog.params(t).max_relations;
+        let limit = catalog.params(t).relations.max_relations;
         // Every source counted whole bounds the distinct pairs from above.
         let bound = self.push_in.pairs_of(peer, t).count() +
             self.push_out.pairs_of(peer, t).count() +
@@ -745,8 +745,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             for fam in catalog.families_with_duty(t) {
                 let have =
                     self.peers_of(links).filter(|&q| self.link_covers(q, t, fam, catalog)).count();
-                if have < prm.f_lo {
-                    report(fam, prm.f_lo - have);
+                if have < prm.relations.f_lo {
+                    report(fam, prm.relations.f_lo - have);
                 }
             }
         }
@@ -759,7 +759,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     continue;
                 }
                 if floor.diverse && high {
-                    if counted == prm.cover_high {
+                    if counted == prm.relations.cover_high {
                         continue;
                     }
                     counted += 1;

@@ -351,7 +351,7 @@ impl Policy for SimCatalog {
                 interest: InterestKind::All,
                 custody_count: 0,
                 duty: Duty::Forward,
-                colours: self.payload_params.m,
+                colours: self.payload_params.relations.m,
             },
             COLUMN => {
                 if self.samplers.contains(&self.node_id) {
@@ -836,24 +836,19 @@ pub fn run_simulation(cfg: SimConfig) -> SimReport {
         if supernodes.contains(&nid) {
             node_cfg.uplink_bps = 1000e6;
         }
-        let payload_params = TypeParams { m: m_colours, ..Default::default() };
+        let mut payload_params = TypeParams::seacast();
+        payload_params.relations.m = m_colours;
 
-        let column_params = TypeParams {
-            announce_extra: AnnounceWidth::AllJoined,
-            eager: true,
-            ..Default::default()
-        };
+        let mut column_params = TypeParams::seacast();
+        column_params.availability.announce_extra = AnnounceWidth::AllJoined;
 
-        let row_params = TypeParams {
-            announce_extra: AnnounceWidth::AllJoined,
-            eager: false,
-            // `seacast.md` §6.3: the rows' first ask and a claim's deferral, both
-            // decided at one second.
-            start_delay: 1.0,
-            serve_limit: (cfg.num_columns / 2) as usize,
-            defer_window: 1.0,
-            ..Default::default()
-        };
+        let mut row_params = TypeParams::pull_only();
+        row_params.availability.announce_extra = AnnounceWidth::AllJoined;
+        // `seacast.md` §6.3: the rows' first ask and a claim's deferral are both at one
+        // second.
+        row_params.pull.start_delay = 1.0;
+        row_params.pull.serve_limit = (cfg.num_columns / 2) as usize;
+        row_params.repair.defer_window = 1.0;
 
         let keeps_rows = cfg.setting == SimSetting::Rows || supernodes.contains(&nid);
 
@@ -1228,7 +1223,7 @@ pub fn run_simulation(cfg: SimConfig) -> SimReport {
         }
     }
     for (&(nid, g, _), &count) in &source_pushes {
-        if count > catalogs[&nid].params(g.type_id).r {
+        if count > catalogs[&nid].params(g.type_id).push.r {
             violations_duty_budget += 1;
         }
     }

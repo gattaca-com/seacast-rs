@@ -517,7 +517,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                         self.pairs.set_first_written((peer, ch.group));
                     }
                     let (g, i) = (ch.group, ch.index);
-                    if catalog.params(g.type_id).source_offers == SourceOffers::Publish {
+                    if catalog.params(g.type_id).availability.source_offers == SourceOffers::Publish
+                    {
                         self.origin_written(g, i, env, catalog);
                     }
                 }
@@ -546,54 +547,6 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         self.note_offers_written(peer, &entry);
         Some(entry)
-    }
-
-    /// A peer on a slow link is offered no more of a coded group than it
-    /// lacks to decode, counting what it holds and what it has been pushed,
-    /// sent and offered: it then asks this node for no more. The lowest
-    /// indices are kept.
-    fn trim_offers<C>(&mut self, peer: PeerId, entry: &mut QueueEntry<B>, catalog: &C)
-    where
-        C: ObjectCatalog<B>,
-    {
-        if !self.slots.get(peer).is_some_and(|slot| slot.slow) {
-            return;
-        }
-        for h in entry.haves.as_mut_slice().iter_mut().filter(|h| h.offer) {
-            let prm = catalog.params(h.group.type_id);
-            if !prm.link_adaptive {
-                continue;
-            }
-            let Some(shape) = self.groups.get(&h.group).and_then(|rec| rec.hdr) else {
-                continue;
-            };
-            if shape.k >= shape.n {
-                continue;
-            }
-            let key = (peer, h.group);
-            let known = self.pairs.has_bits(&key) |
-                self.pairs.pushed_bits(&key) |
-                self.pairs.sent_to(&key).unwrap_or_default() |
-                self.pairs.offered_to(&key).unwrap_or_default();
-            let cap = crate::types::share(shape.n, prm.slow_offer_pct);
-            let room = cap.saturating_sub(known.popcount()) as usize;
-            let mut kept = Bitmap::new();
-            for index in h.bits.and_not(&known).iter().take(room) {
-                kept.set(index);
-            }
-            h.bits = kept;
-        }
-        entry.haves.retain(|h| !h.offer || !h.bits.is_empty());
-    }
-
-    /// Records offers written to `peer` so answers to asks on them are exempt
-    /// from `SERVE_BUDGET` (`seacast.md` §4.5 `offers_in`).
-    fn note_offers_written(&mut self, peer: PeerId, entry: &QueueEntry<B>) {
-        for h in entry.haves.iter() {
-            if h.offer {
-                self.pairs.add_offered_to((peer, h.group), &h.bits);
-            }
-        }
     }
 
     /// Chooses the index in `queue[peer].normal` to pop next (`seacast.md`

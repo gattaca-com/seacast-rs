@@ -56,7 +56,10 @@ pub trait PayloadHost {
 /// The payload's parameters on this binding: one colour, one relation both
 /// ways, kept by the host as its topic's mesh. The rest are the defaults.
 pub fn payload_params() -> TypeParams {
-    TypeParams { m: 1, symmetric: true, host_relations: true, ..TypeParams::default() }
+    let mut params = TypeParams::seacast();
+    params.relations.symmetric = true;
+    params.relations.host_relations = true;
+    params
 }
 
 /// The JOIN a subscription to the payload's topic stands for, ours and a

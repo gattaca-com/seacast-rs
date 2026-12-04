@@ -91,7 +91,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return Bitmap::EMPTY;
         }
         let t = g.type_id;
-        let promise = catalog.params(t).promise;
+        let promise = catalog.params(t).pull.promise;
         let at_bits = env.now().to_bits();
         let mut asked = Bitmap::new();
         // Our probe of the group, settled while queued, is not written (§4.6).
@@ -107,20 +107,20 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             }
             if waits && !self.groups.get(&g).is_some_and(|r| r.probe_sent) {
                 // Our probe, written now: its promise and the verdict's wait start here.
-                if !self.promises.insert(a, peer, at_bits) {
+                if !self.pull.promises.insert(a, peer, at_bits) {
                     continue;
                 }
-                let window = catalog.params(t).defer_window;
+                let window = catalog.params(t).repair.defer_window;
                 env.schedule_after(window, TimerEvent::PromiseDue { ask: a, peer, at_bits });
                 let rec = self.groups.rec(g);
                 rec.probe_sent = true;
                 let now = env.now();
                 let at = rec.reconsider_at.map(f64::from_bits).unwrap_or(now).max(now + window);
                 self.arm(g, at, env);
-            } else if want.track_promise && !self.promises.contains(a, peer) {
+            } else if want.track_promise && !self.pull.promises.contains(a, peer) {
                 // An ask whose promise cannot be recorded is not written: its retry
                 // takes it up.
-                if !self.promises.insert(a, peer, at_bits) {
+                if !self.pull.promises.insert(a, peer, at_bits) {
                     continue;
                 }
                 env.schedule_after(promise, TimerEvent::PromiseDue { ask: a, peer, at_bits });

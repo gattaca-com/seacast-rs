@@ -1,14 +1,339 @@
 use crate::{
-    bitmap::{Bitmap, MAX_BITMAP_BITS},
-    collections::{InlineVec, MAX_ENTRY_CONTROL, PreallocVec},
+    bitmap::{Bitmap, MAX_BITMAP_BITS, MAX_CHUNKS},
+    collections::{
+        InlineVec, MAX_ENTRY_CONTROL, MAX_INLINE_OFFERS, PeerSets, PeerSlab, PreallocMap,
+        PreallocSet, PreallocVec,
+    },
     message::{Have, Queued, Want},
     node::SeacastNode,
-    state::{GroupBits, PeerSet},
+    state::{AskPeers, GroupBits, Pairs, Peer, PeerSet},
     traits::{ChunkBuffer, ObjectCatalog, PenaltyReason, RngSource, RuntimeEnv, TimerEvent},
-    types::{Ask, Duty, GroupId, InterestKind, NO_PEER, PeerId, Timestamp, TypeId, TypeParams},
+    types::{
+        Ask, ChunkId, Duty, GroupId, InterestKind, NO_PEER, NodeConfig, NodeId, PeerId, Timestamp,
+        TypeId, TypeParams,
+    },
 };
 
+/// Per-node state owned by the pull mechanism: offer ledger, promises,
+/// parking, standing requests and serve accounting.
+pub struct PullState {
+    /// The parks of a node whose connection closed, until their end: a
+    /// `PeerId` is a connection's, and a park outlives it (`seacast-lite.md`
+    /// §8.1).
+    pub kept_parks: PreallocMap<(NodeId, GroupId), Timestamp>,
+    pub serve_count: PreallocMap<(PeerId, ChunkId), usize>,
+    pub standing: PeerSets<(GroupId, u32)>,
+    /// The ids answered in the frame `on_want` handles, with each answer's
+    /// position: an id is answered once a frame (§4.5).
+    pub(crate) frame_ids: PreallocMap<ChunkId, usize>,
+    /// Peers whose standing request for a chunk was routed (`seacast.md` §4.5
+    /// `routed_standing`).
+    pub routed_standing: PeerSets<(GroupId, u32)>,
+    // Pull discipline, offer ledger, promises, and parking (`seacast-lite.md` §6.1, §8.1)
+    pub offers: PreallocMap<Ask, InlineVec<PeerId, MAX_INLINE_OFFERS>>,
+    pub tried: AskPeers<Timestamp>,
+    /// When each ask was last made and, for a type with an `ask_limit`, of
+    /// which peer; `NO_PEER` otherwise.
+    pub asked_at: PreallocMap<Ask, (Timestamp, PeerId)>,
+    pub promises: AskPeers<u64>,
+    pub asked_parked: PeerSets<(GroupId, u32)>,
+    pub last_resort_armed: PreallocSet<(GroupId, u32)>,
+    pub retry_armed: PreallocSet<Ask>,
+    pub held_back: PreallocMap<(GroupId, u32), Ask>,
+    /// Groups with offers taken in over the IHAVE limits: their asks are the
+    /// next heartbeat's.
+    pub(crate) held_groups: PreallocSet<GroupId>,
+    /// The heartbeat's other set of held groups: it takes up those held when
+    /// its pass begins while a retry holds a group again in this one.
+    pub(crate) held_spare: PreallocSet<GroupId>,
+    /// Unknown groups a peer has named in WANTs, counted apart from `named`,
+    /// with the time each place ends (`seacast.md` §4.5 `admitted_group`).
+    pub(crate) wanted_groups: PreallocMap<(PeerId, GroupId), u64>,
+    /// Routed requests of a node passed on per type since `reset_period`
+    /// (`seacast.md` §4.5 `forwarded`, X6). By node, so that connecting again
+    /// does not reset the count.
+    pub forwarded: PreallocMap<(NodeId, TypeId), usize>,
+}
+
+impl PullState {
+    pub(crate) fn new(config: &NodeConfig) -> Self {
+        let cap = &config.capacities;
+        Self {
+            kept_parks: PreallocMap::with_capacity(cap.max_kept_parks),
+            serve_count: PreallocMap::with_capacity(cap.max_seen_ids),
+            standing: PeerSets::with_capacity(cap.max_asks, cap.max_peers),
+            frame_ids: PreallocMap::with_capacity(MAX_BITMAP_BITS),
+            routed_standing: PeerSets::with_capacity(cap.max_asks, cap.max_peers),
+            offers: PreallocMap::with_capacity(cap.max_asks),
+            tried: AskPeers::with_capacity(
+                cap.max_ask_peers,
+                config.max_asks_per_peer,
+                cap.max_peers,
+            ),
+            asked_at: PreallocMap::with_capacity(cap.max_asks),
+            promises: AskPeers::with_capacity(
+                cap.max_ask_peers,
+                config.max_asks_per_peer,
+                cap.max_peers,
+            ),
+            asked_parked: PeerSets::with_capacity(cap.max_asks, cap.max_peers),
+            last_resort_armed: PreallocSet::with_capacity(cap.max_asks),
+            retry_armed: PreallocSet::with_capacity(cap.max_asks),
+            held_back: PreallocMap::with_capacity(cap.max_asks),
+            held_groups: PreallocSet::with_capacity(2 * cap.max_groups),
+            held_spare: PreallocSet::with_capacity(2 * cap.max_groups),
+            wanted_groups: PreallocMap::with_capacity(cap.max_peers * config.max_pending_groups),
+            forwarded: PreallocMap::with_capacity(cap.max_peers * cap.max_types),
+        }
+    }
+
+    pub(crate) fn restore_parks(
+        &mut self,
+        peer: PeerId,
+        id: NodeId,
+        now: Timestamp,
+        pairs: &mut Pairs,
+    ) {
+        self.kept_parks.retain(|&(of, group), &mut until| {
+            if of == id && now < until {
+                pairs.set_park((peer, group), until);
+            }
+            of != id && now < until
+        });
+    }
+
+    pub(crate) fn save_parks(&mut self, peer: PeerId, id: NodeId, now: Timestamp, pairs: &Pairs) {
+        self.kept_parks.retain(|_, &mut until| now < until);
+        for (&(q, group), until) in pairs.parks() {
+            if q == peer && now < until {
+                self.kept_parks.insert((id, group), until);
+            }
+        }
+    }
+
+    pub(crate) fn reset_period(&mut self) {
+        self.forwarded.clear();
+    }
+
+    pub(crate) fn disconnect_peer(&mut self, peer: PeerId) {
+        self.serve_count.retain(|&(q, _), _| q != peer);
+
+        self.standing.remove_peer(peer);
+        self.routed_standing.remove_peer(peer);
+
+        // Remove peer from ordered offer lists
+        self.offers.retain(|_, list| {
+            list.remove_item(&peer);
+            !list.is_empty()
+        });
+
+        // Close promises and tried records for this peer
+        self.tried.remove_peer(peer);
+        // Its asks count against no pair of the next connection with its id.
+        self.asked_at.retain(|_, asked| {
+            if asked.1 == peer {
+                asked.1 = NO_PEER;
+            }
+            true
+        });
+        self.promises.remove_peer(peer);
+        self.asked_parked.remove_peer(peer);
+        self.wanted_groups.retain(|&(q, _), _| q != peer);
+    }
+
+    pub(crate) fn remove_groups(
+        &mut self,
+        slots: &mut PeerSlab<Peer>,
+        gone: impl Fn(&GroupId) -> bool,
+    ) {
+        self.serve_count.retain(|(_, id), _| !gone(&GroupId::of_chunk_id(id)));
+        self.kept_parks.retain(|(_, of), _| !gone(of));
+        self.standing.retain_keys(|(of, _)| !gone(of));
+        self.routed_standing.retain_keys(|(of, _)| !gone(of));
+
+        // The pull state: offers with their announcers' counts, then what hangs off an
+        // ask.
+        self.offers.retain(|ask, announcers| {
+            if !gone(&ask.group) {
+                return true;
+            }
+            for &p in announcers.iter() {
+                if let Some(slot) = slots.get_mut(p) {
+                    slot.listed_count = slot.listed_count.saturating_sub(1);
+                }
+            }
+            false
+        });
+        self.tried.retain(|ask, _, _| !gone(&ask.group));
+        self.asked_at.retain(|ask, _| !gone(&ask.group));
+        self.promises.retain(|ask, _, _| !gone(&ask.group));
+        self.asked_parked.retain_keys(|(of, _)| !gone(of));
+        self.last_resort_armed.retain(|(of, _)| !gone(of));
+        self.retry_armed.retain(|ask| !gone(&ask.group));
+        self.held_back.retain(|(of, _), _| !gone(of));
+        self.wanted_groups.retain(|&(peer, ref of), _| {
+            if gone(of) {
+                if let Some(slot) = slots.get_mut(peer) {
+                    slot.wanted_count = slot.wanted_count.saturating_sub(1);
+                }
+            }
+            !gone(of)
+        });
+    }
+}
+
 impl<B: ChunkBuffer> SeacastNode<B> {
+    /// Whether `peer` may have WANT state kept for `group`: always for an open
+    /// group, else as one of the `MAX_PENDING_GROUPS` unknown groups it has
+    /// named in WANTs, counted apart from `named`. A place lasts `GROUP_TTL`
+    /// from the group's first naming (`seacast.md` §4.5 `admitted_group`).
+    pub fn admit_want_group(
+        &mut self,
+        peer: PeerId,
+        group: &GroupId,
+        now: Timestamp,
+        prm: &TypeParams,
+    ) -> bool {
+        if self.groups.get(group).is_some_and(|r| r.hdr.is_some()) ||
+            self.pull.wanted_groups.contains_key(&(peer, *group))
+        {
+            return true;
+        }
+        let Some(slot) = self.slots.get_mut(peer) else {
+            return false;
+        };
+        if slot.wanted_count >= self.config.max_pending_groups || self.pull.wanted_groups.is_full()
+        {
+            return false;
+        }
+        self.pull.wanted_groups.insert((peer, *group), (now + prm.retention.group_ttl).to_bits());
+        slot.wanted_count += 1;
+        true
+    }
+
+    /// Frees every peer's WANT place for `group`, which has opened.
+    pub(crate) fn release_wanted_group(&mut self, group: &GroupId) {
+        let slots = &mut self.slots;
+        self.pull.wanted_groups.retain(|&(peer, ref of), _| {
+            if of == group {
+                if let Some(slot) = slots.get_mut(peer) {
+                    slot.wanted_count = slot.wanted_count.saturating_sub(1);
+                }
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Frees the WANT places whose lifetime has passed, with the asker's
+    /// standing requests, route marks and interest bits for the group
+    /// (`seacast.md` §4.5 `release_wanted_groups`).
+    pub(crate) fn release_wanted_groups(&mut self, now: Timestamp) {
+        let (slots, pairs) = (&mut self.slots, &mut self.pairs);
+        let (standing, routed) = (&mut self.pull.standing, &mut self.pull.routed_standing);
+        self.pull.wanted_groups.retain(|&(peer, group), &mut until| {
+            if f64::from_bits(until) > now {
+                return true;
+            }
+            if let Some(slot) = slots.get_mut(peer) {
+                slot.wanted_count = slot.wanted_count.saturating_sub(1);
+            }
+            pairs.clear_want_p(&(peer, group));
+            standing.remove_peer_if(peer, |&(of, _)| of == group);
+            routed.remove_peer_if(peer, |&(of, _)| of == group);
+            false
+        });
+    }
+
+    #[inline]
+    pub fn over_ihave_limits(&self, peer: PeerId, t: TypeId, prm: &TypeParams) -> bool {
+        self.slots.get(peer).is_some_and(|s| {
+            let beat = s.beat(t);
+            beat.ihave_frames > prm.pull.max_ihave_messages ||
+                beat.ihave_asked >= prm.pull.max_ihave_length
+        })
+    }
+
+    pub(crate) fn expire_pull_state<C: ObjectCatalog<B>>(&mut self, now: Timestamp, catalog: &C) {
+        self.release_wanted_groups(now);
+
+        // `tried`, and `asked_parked` with it, live as long as an offer does; an ask's
+        // time, its window; a park, `PARK_TTL` (`seacast-lite.md` §8.1).
+        let cutoff = |t: TypeId| now - catalog.params(t).pull.offer_ttl;
+        let asked_parked = &mut self.pull.asked_parked;
+        self.pull.tried.retain(|ask, peer, at| {
+            if at >= cutoff(ask.group.type_id) {
+                return true;
+            }
+            asked_parked.remove(&(ask.group, ask.index), peer);
+            false
+        });
+        let (groups, pairs, config) = (&mut self.groups, &mut self.pairs, &self.config);
+        self.pull.asked_at.retain(|ask, &mut (at, peer)| {
+            let open = now - at < config.ask_window(catalog.params(ask.group.type_id));
+            if !open {
+                if let Some(rec) = groups.get_mut(&ask.group) {
+                    rec.asks_open = rec.asks_open.saturating_sub(1);
+                }
+                if peer != NO_PEER {
+                    pairs.sub_ask(&(peer, ask.group));
+                }
+            }
+            open
+        });
+
+        // Expire OFFER_TTL (30s after announcer's last offer of the group,
+        // `seacast-lite.md` §8.1)
+        while let Some((p, g)) = self.pairs.expired_offer(cutoff) {
+            let bits = self.pairs.take_offered(&(p, g)).unwrap_or(Bitmap::EMPTY);
+            self.drop_offers(g, &bits, p);
+        }
+    }
+
+    pub(crate) fn retry_held_offers<E, C>(&mut self, env: &mut E, catalog: &C, waiting: &[TypeId])
+    where
+        E: RuntimeEnv<B>,
+        C: ObjectCatalog<B>,
+    {
+        let due = |t| !waiting.contains(&t);
+        // Every ask held back is retried, a batch at a time. A retry that is held back
+        // again waits for the next heartbeat: at most as many are taken as were
+        // held.
+        let mut left = self.pull.held_back.iter().filter(|(_, a)| due(a.group.type_id)).count();
+        while left > 0 {
+            let mut batch: InlineVec<Ask, MAX_CHUNKS> = InlineVec::new();
+            let of_beat = self.pull.held_back.iter().filter(|(_, a)| due(a.group.type_id));
+            for (_, &a) in of_beat.take(left.min(MAX_CHUNKS)) {
+                let _ = batch.push(a);
+            }
+            left -= batch.len();
+            for a in &batch {
+                self.pull.held_back.remove(&(a.group, a.index));
+            }
+            for a in batch {
+                self.retry_offer(a, env, catalog);
+            }
+        }
+
+        // Offers taken in over the limits: what they name is asked for now, a group at
+        // a time. A group held again by a retry waits for the next heartbeat, and
+        // takes no other group's turn.
+        let spare =
+            core::mem::replace(&mut self.pull.held_spare, crate::PreallocSet::with_capacity(0));
+        let mut held = core::mem::replace(&mut self.pull.held_groups, spare);
+        for &g in held.iter() {
+            if !due(g.type_id) {
+                self.pull.held_groups.insert(g);
+                continue;
+            }
+            for a in self.ledger(&g, catalog) {
+                self.retry_offer(a, env, catalog);
+            }
+        }
+        held.clear();
+        self.pull.held_spare = held;
+    }
+
     /// Handles an arriving offer (`Have` with `offer = true`, `seacast.md`
     /// §4.3 `on_offer` + `seacast-lite.md` §4.4).
     pub fn on_offer<E, C, R>(
@@ -64,13 +389,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             let held = self.pairs.offered(&(peer, g)).unwrap_or_default();
             self.pairs.set_offered((peer, g), held | wanted);
             self.pairs.set_offer_at((peer, g), now);
-            self.held_groups.insert(g);
+            self.pull.held_groups.insert(g);
             return InlineVec::new();
         }
 
-        let start_delay = catalog.params(t).start_delay;
+        let start_delay = catalog.params(t).pull.start_delay;
         if now - known_at < start_delay {
-            return self.deferred_offers(peer, h, &interest, known_at, start_delay, env);
+            return self.deferred_offers(peer, h, &interest, known_at, env, catalog);
         }
 
         let mine = self.groups.bits(&g, GroupBits::Mine).unwrap_or(Bitmap::EMPTY);
@@ -102,7 +427,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let mut asks = InlineVec::new();
         for a in candidates {
             if self.over_ihave_limits(peer, t, catalog.params(t)) {
-                self.held_back.insert((a.group, a.index), a);
+                self.pull.held_back.insert((a.group, a.index), a);
             } else if self.may_ask(a, peer, env, catalog) {
                 let _ = asks.push(a);
                 if let Some(beat) = self.slots.get_mut(peer).and_then(|slot| slot.beat_mut(t)) {
@@ -115,32 +440,88 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
     /// Records offers arriving before `START_DELAY` and schedules their first
     /// retry after the delay (`seacast.md` §4.3 `deferred_offers`,
-    /// `[D8]`).
-    fn deferred_offers<E>(
+    /// `[D8]`). Under `rarest_asks`, one start timer per group wakes the whole
+    /// ledger in rarest-first order instead of firing index by index.
+    fn deferred_offers<E, C>(
         &mut self,
         peer: PeerId,
         h: &Have,
         interest: &Bitmap,
         known_at: Timestamp,
-        start_delay: f64,
         env: &mut E,
+        catalog: &C,
     ) -> InlineVec<Ask, MAX_BITMAP_BITS>
     where
         E: RuntimeEnv<B>,
+        C: ObjectCatalog<B>,
     {
         let g = h.group;
         let now = env.now();
-        let due = (known_at + start_delay - now).max(0.0) + 1e-6;
         let mine = self.groups.bits(&g, GroupBits::Mine).unwrap_or(Bitmap::EMPTY);
         let wanted = (h.bits & interest).and_not(&mine);
+        let pull = &catalog.params(g.type_id).pull;
+        let start_at = known_at + pull.start_delay;
         for i in wanted.iter() {
             let a = Ask::new(g, i);
             self.add_offer(a, peer, now);
-            if self.retry_armed.insert(a) {
-                env.schedule_after(due, TimerEvent::RetryOffer(a));
+            if !pull.rarest_asks {
+                self.arm_offer_start(a, start_at, now, env);
             }
         }
+        if pull.rarest_asks && !wanted.is_empty() {
+            self.arm_offer_start(Ask::new(g, 0), start_at, now, env);
+        }
         InlineVec::new()
+    }
+
+    /// Dispatches `TimerEvent::RetryOffer`. A start-delay timer under
+    /// `rarest_asks` evaluates the group's offer ledger in rarest-first order.
+    pub(crate) fn on_retry_offer_timer<E, C, R>(
+        &mut self,
+        ask: Ask,
+        env: &mut E,
+        catalog: &C,
+        rng: &mut R,
+    ) where
+        E: RuntimeEnv<B>,
+        C: ObjectCatalog<B>,
+        R: RngSource,
+    {
+        let start = self.pull.retry_armed.remove(&ask);
+        let prm = catalog.params(ask.group.type_id);
+        if start && prm.pull.rarest_asks {
+            let mut asks = self.ledger(&ask.group, catalog);
+            // Break rarity ties at random before sorting rarest-first.
+            rng.shuffle(asks.as_mut_slice());
+            self.rarest_first(asks.as_mut_slice(), prm);
+            for a in asks {
+                self.retry_offer(a, env, catalog);
+            }
+            return;
+        }
+        self.retry_offer(ask, env, catalog);
+    }
+
+    /// Arms a `start_delay` timer once per key. Under `rarest_asks`, callers
+    /// pass `Ask::new(group, 0)` as the group's sole start marker; no ordinary
+    /// ask timer can collide with it while `now - known_at < start_delay`. If
+    /// `retry_armed` is full, the group falls back to `held_groups` for the
+    /// next heartbeat rather than stranding.
+    fn arm_offer_start<E: RuntimeEnv<B>>(
+        &mut self,
+        ask: Ask,
+        start_at: Timestamp,
+        now: Timestamp,
+        env: &mut E,
+    ) {
+        if self.pull.retry_armed.contains(&ask) {
+            return;
+        }
+        if self.pull.retry_armed.insert(ask) {
+            env.schedule_after((start_at - now).max(0.0) + 1e-6, TimerEvent::RetryOffer(ask));
+        } else {
+            self.pull.held_groups.insert(ask.group);
+        }
     }
 
     /// Handles incoming `Want` asks from `peer` (`seacast.md` §4.5 `on_want`),
@@ -177,10 +558,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             let t = g.type_id;
             let declared =
                 self.join_recv(peer, t).is_some_and(|j| j.interest == InterestKind::Declared);
-            let serve_limit = catalog.params(t).serve_limit;
+            let serve_limit = catalog.params(t).pull.serve_limit;
             let count = self.groups.get(&g).and_then(|r| r.hdr.as_ref()).map(|h| h.n);
             let max_idx = count.unwrap_or(catalog.params(t).max_indices);
-            let budget = catalog.params(t).max_served_per_heartbeat;
+            let budget = catalog.params(t).pull.max_served_per_heartbeat;
             // Routed only through a node whose duty towards `peer` is FORWARD (§4.5).
             let hops = if self.join_sent(peer, t).is_some_and(|j| j.duty == Duty::Forward) {
                 w.hops
@@ -248,16 +629,16 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                             self.probe_waiting.insert((g, idx), peer)
                         {
                             self.probe_waiting_of.insert((peer, g), idx);
-                            self.standing.remove(&(g, idx), peer);
-                            self.routed_standing.remove(&(g, idx), peer);
+                            self.pull.standing.remove(&(g, idx), peer);
+                            self.pull.routed_standing.remove(&(g, idx), peer);
                         }
                     } else if (declared || w.standing) &&
                         waiting != Some(idx) &&
                         (hops == 0 || passed || in_our_interest)
                     {
-                        self.standing.insert((g, idx), peer);
+                        self.pull.standing.insert((g, idx), peer);
                         if hops > 0 {
-                            self.routed_standing.insert((g, idx), peer);
+                            self.pull.routed_standing.insert((g, idx), peer);
                         }
                     }
                     continue;
@@ -270,7 +651,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 // An id asked twice in one frame is answered and counted once; a
                 // probe of the cell through its other type takes its exemption on
                 // the answer already chosen (§4.5).
-                if let Some(&ans_idx) = self.frame_ids.get(&mid) {
+                if let Some(&ans_idx) = self.pull.frame_ids.get(&mid) {
                     if flagged {
                         self.pairs.set_probe_served((peer, g));
                         let (ag, aidx) = answers[ans_idx];
@@ -285,14 +666,15 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 if self.unwanted.contains(&(peer, mid)) && !flagged {
                     continue;
                 }
-                if self.serve_count.get(&(peer, mid)).copied().unwrap_or(0) >=
-                    catalog.params(t).gossip_retransmission
+                if self.pull.serve_count.get(&(peer, mid)).copied().unwrap_or(0) >=
+                    catalog.params(t).pull.gossip_retransmission
                 {
                     continue;
                 }
                 // An answer whose counts cannot be kept is not given: the limits
                 // would not hold.
-                if self.serve_count.is_full() && !self.serve_count.contains_key(&(peer, mid)) ||
+                if self.pull.serve_count.is_full() &&
+                    !self.pull.serve_count.contains_key(&(peer, mid)) ||
                     !self.pairs.has_room(&(peer, g))
                 {
                     continue;
@@ -307,7 +689,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                         beat.served_now += 1;
                     }
                 }
-                *self.serve_count.entry_or_default((peer, mid)) += 1;
+                *self.pull.serve_count.entry_or_default((peer, mid)) += 1;
                 self.pairs.add_served((peer, g));
                 if flagged {
                     // The cap is taken, and the answer passes the write's filter once,
@@ -321,11 +703,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 if let Some(at) = at {
                     taken[at].1.set(idx);
                 }
-                self.frame_ids.insert(mid, answers.len());
+                self.pull.frame_ids.insert(mid, answers.len());
                 let _ = answers.push((g, idx));
             }
         }
-        self.frame_ids.clear();
+        self.pull.frame_ids.clear();
         answers
     }
 
@@ -379,7 +761,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     {
         // One index at a time, so that no list of every (index, peer) is needed.
         let mut indices = Bitmap::new();
-        for &(g, i) in self.standing.keys() {
+        for &(g, i) in self.pull.standing.keys() {
             if g == group {
                 indices.set(i);
             }
@@ -387,15 +769,15 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let mut out = std::mem::replace(&mut self.peer_scratch, PreallocVec::with_capacity(0));
         for i in indices.iter() {
             out.clear();
-            for q in self.standing.iter(&(group, i)) {
-                let routed = self.routed_standing.contains(&(group, i), q);
+            for q in self.pull.standing.iter(&(group, i)) {
+                let routed = self.pull.routed_standing.contains(&(group, i), q);
                 if self.outside(q, &group, i, routed, catalog) {
                     let _ = out.push(q);
                 }
             }
             for &q in out.iter() {
-                self.standing.remove(&(group, i), q);
-                self.routed_standing.remove(&(group, i), q);
+                self.pull.standing.remove(&(group, i), q);
+                self.pull.routed_standing.remove(&(group, i), q);
             }
         }
         self.peer_scratch = out;
@@ -407,7 +789,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             };
             let mut kept = bits;
             for i in bits.iter() {
-                let routed = self.routed_standing.contains(&(group, i), q);
+                let routed = self.pull.routed_standing.contains(&(group, i), q);
                 if self.outside(q, &group, i, routed, catalog) {
                     kept.clear(i);
                 }
@@ -424,8 +806,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// `group`'s index count `n` once it is known (`seacast.md` §4.5
     /// `drop_wants_beyond`).
     pub(crate) fn drop_wants_beyond(&mut self, group: GroupId, n: u32) {
-        self.standing.retain_keys(|&(g, i)| g != group || i < n);
-        self.routed_standing.retain_keys(|&(g, i)| g != group || i < n);
+        self.pull.standing.retain_keys(|&(g, i)| g != group || i < n);
+        self.pull.routed_standing.retain_keys(|&(g, i)| g != group || i < n);
         self.pairs.retain_want_p(&group, &self.peers, |i| i < n);
     }
 
@@ -455,13 +837,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return false;
         };
         let key = (id, t);
-        let passed = match self.forwarded.get(&key) {
+        let passed = match self.pull.forwarded.get(&key) {
             Some(&n) => n,
             // No room for a count: the limit could not be held.
-            None if self.forwarded.is_full() => return false,
+            None if self.pull.forwarded.is_full() => return false,
             None => 0,
         };
-        if passed >= catalog.params(t).forward_limit {
+        if passed >= catalog.params(t).pull.forward_limit {
             return false;
         }
         let now = env.now();
@@ -485,7 +867,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if !self.enqueue(q, Queued::from_want(want), false, env) {
             return false;
         }
-        *self.forwarded.entry_or_default(key) += 1;
+        *self.pull.forwarded.entry_or_default(key) += 1;
         true
     }
 
@@ -496,17 +878,17 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
-        if !self.standing.contains_key(&(group, index)) {
+        if !self.pull.standing.contains_key(&(group, index)) {
             return;
         }
         if self.resolve_chunk(&group, index).is_none() {
-            self.standing.remove_key(&(group, index));
-            self.routed_standing.remove_key(&(group, index));
+            self.pull.standing.remove_key(&(group, index));
+            self.pull.routed_standing.remove_key(&(group, index));
             return;
         }
         let t = group.type_id;
-        let serve_limit = catalog.params(t).serve_limit;
-        let budget = catalog.params(t).max_served_per_heartbeat;
+        let serve_limit = catalog.params(t).pull.serve_limit;
+        let budget = catalog.params(t).pull.max_served_per_heartbeat;
         let now = env.now();
 
         self.for_each(PeerSet::Standing(group, index), |node, q| {
@@ -535,8 +917,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             }
             node.note_push(q, group, index, now, catalog);
         });
-        self.standing.remove_key(&(group, index));
-        self.routed_standing.remove_key(&(group, index));
+        self.pull.standing.remove_key(&(group, index));
+        self.pull.routed_standing.remove_key(&(group, index));
     }
 
     /// Answers the probes kept for `(group, index)`, now stored, received or
@@ -559,7 +941,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return;
         };
         let t = group.type_id;
-        let serve_limit = catalog.params(t).serve_limit;
+        let serve_limit = catalog.params(t).pull.serve_limit;
         let now = env.now();
         self.for_each(PeerSet::ProbeWaiting(group, index), |node, q| {
             node.probe_waiting_of.remove(&(q, group));
@@ -602,23 +984,23 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     {
         let now = env.now();
         let prm = catalog.params(ask.group.type_id);
-        let (iwant_win, ask_limit) = (self.config.ask_window(prm), prm.ask_limit);
-        let last = self.asked_at.get(&ask).copied();
+        let (iwant_win, ask_limit) = (self.config.ask_window(prm), prm.pull.ask_limit);
+        let last = self.pull.asked_at.get(&ask).copied();
         let known = match last {
             Some((at, _)) if now - at < iwant_win => return false,
             Some(_) => true,
             // An ask that cannot be recorded is not made: nothing would stop its repeat. The
             // next heartbeat takes its group up again.
-            None if self.asked_at.is_full() => {
-                self.held_groups.insert(ask.group);
+            None if self.pull.asked_at.is_full() => {
+                self.pull.held_groups.insert(ask.group);
                 return false;
             }
             // Nor, of a peer on a slow link, one for an index past what the node
             // lacks to decode. Of any peer under `cap_asks`.
-            None if (prm.cap_asks || self.link_slow(peer, prm)) &&
+            None if (prm.pull.cap_asks || prm.pull.link_adaptive && self.link_slow(peer)) &&
                 self.asks_reach_share(&ask.group, peer, catalog) =>
             {
-                self.held_groups.insert(ask.group);
+                self.pull.held_groups.insert(ask.group);
                 return false;
             }
             None => false,
@@ -627,10 +1009,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // one over the type's bound on the peer and group or uncounted.
         let pair = (peer, ask.group);
         let counted = ask_limit != usize::MAX;
-        if !self.tried.has_room(ask, peer) ||
+        if !self.pull.tried.has_room(ask, peer) ||
             counted && !(self.ask_room(ask, peer, ask_limit) && self.pairs.has_room(&pair))
         {
-            self.held_groups.insert(ask.group);
+            self.pull.held_groups.insert(ask.group);
             return false;
         }
         if counted {
@@ -640,12 +1022,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             }
             self.pairs.add_ask(pair);
         }
-        self.asked_at.insert(ask, (now, if counted { peer } else { NO_PEER }));
+        self.pull.asked_at.insert(ask, (now, if counted { peer } else { NO_PEER }));
         if !known && let Some(rec) = self.groups.get_mut(&ask.group) {
             rec.asks_open = rec.asks_open.saturating_add(1);
         }
-        self.tried.insert(ask, peer, now);
-        env.schedule_after(iwant_win + prm.retry_slack, TimerEvent::RetryOffer(ask));
+        self.pull.tried.insert(ask, peer, now);
+        env.schedule_after(iwant_win + prm.pull.retry_slack, TimerEvent::RetryOffer(ask));
         true
     }
 
@@ -656,31 +1038,16 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if limit == usize::MAX {
             return true;
         }
-        let own = self.asked_at.get(&ask).is_some_and(|asked| asked.1 == peer);
+        let own = self.pull.asked_at.get(&ask).is_some_and(|asked| asked.1 == peer);
         self.pairs.asks(&(peer, ask.group)).saturating_sub(own as usize) < limit
     }
 
     /// Under `rarest_asks`, puts first the asks the fewest peers announced,
     /// as far as their lists tell.
     fn rarest_first(&self, asks: &mut [Ask], prm: &TypeParams) {
-        if prm.rarest_asks {
-            asks.sort_unstable_by_key(|ask| self.offers.get(ask).map_or(0, |list| list.len()));
+        if prm.pull.rarest_asks {
+            asks.sort_unstable_by_key(|ask| self.pull.offers.get(ask).map_or(0, |list| list.len()));
         }
-    }
-
-    /// The host tells that the link to `peer` is slow, or no longer is: the
-    /// peer is behind on what it is sent. Kept until the connection closes.
-    /// Read only for a type with `TypeParams::link_adaptive`.
-    pub fn set_link_slow(&mut self, peer: PeerId, slow: bool) {
-        if let Some(slot) = self.slots.get_mut(peer) {
-            slot.slow = slow;
-        }
-    }
-
-    /// Whether `peer` is on a link the host called slow, for a type where the
-    /// node follows that.
-    pub(crate) fn link_slow(&self, peer: PeerId, prm: &TypeParams) -> bool {
-        prm.link_adaptive && self.slots.get(peer).is_some_and(|slot| slot.slow)
     }
 
     /// Whether the chunks held of `group` and the indices asked for are as
@@ -710,11 +1077,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 .groups
                 .bits(group, GroupBits::Interest)
                 .is_some_and(|interest| interest.is_unbounded());
-            if !(prm.cap_asks && any_k) {
+            if !(prm.pull.cap_asks && any_k) {
                 return false;
             }
         }
-        let pct = prm.slow_ask_pct;
+        let pct = prm.pull.slow_ask_pct;
         let cap = match rec.hdr {
             Some(shape) if shape.k < shape.n => crate::types::share(shape.n, pct),
             Some(_) => return false,
@@ -751,8 +1118,17 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         let now = env.now();
         let prm = catalog.params(ask.group.type_id);
-        let (iwant_win, ask_limit) = (self.config.ask_window(prm), prm.ask_limit);
-        if let Some(&(at, _)) = self.asked_at.get(&ask) {
+        let start_delay = prm.pull.start_delay;
+        if start_delay > 0.0 &&
+            let Some(known_at) = self.groups.get(&ask.group).and_then(|rec| rec.known_at) &&
+            now - known_at < start_delay
+        {
+            let start_ask = if prm.pull.rarest_asks { Ask::new(ask.group, 0) } else { ask };
+            self.arm_offer_start(start_ask, known_at + start_delay, now, env);
+            return;
+        }
+        let (iwant_win, ask_limit) = (self.config.ask_window(prm), prm.pull.ask_limit);
+        if let Some(&(at, _)) = self.pull.asked_at.get(&ask) {
             if now - at < iwant_win {
                 return;
             }
@@ -765,13 +1141,14 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // An announcer at its bound is passed over for one with room. With none, the
         // group waits for a place to free, as `may_ask` holds it.
         let free = |q: PeerId| cand(q) && !self.outstanding(q, ask);
-        let room =
-            |q: PeerId| free(q) && self.tried.has_room(ask, q) && self.ask_room(ask, q, ask_limit);
+        let room = |q: PeerId| {
+            free(q) && self.pull.tried.has_room(ask, q) && self.ask_room(ask, q, ask_limit)
+        };
         let Some(pick) = self.pick_announcer(ask, room) else {
             if self.announcers(ask).any(free) {
-                self.held_groups.insert(ask.group);
+                self.pull.held_groups.insert(ask.group);
             } else {
-                env.schedule_after(iwant_win + prm.retry_slack, TimerEvent::RetryOffer(ask));
+                env.schedule_after(iwant_win + prm.pull.retry_slack, TimerEvent::RetryOffer(ask));
             }
             return;
         };
@@ -784,7 +1161,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// Returns `true` if an ask for `ask` to `peer` is currently promised or
     /// queued (`outstanding(q, a)`).
     pub fn outstanding(&self, peer: PeerId, ask: Ask) -> bool {
-        self.promises.contains(ask, peer) || self.sends.ask_waiting(peer, ask)
+        self.pull.promises.contains(ask, peer) || self.sends.ask_waiting(peer, ask)
     }
 
     /// Records `peer`'s offer of `ask` (`seacast-lite.md` §6.1 `add_offer(a,
@@ -803,10 +1180,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         };
         // With no room for the ask's list the peer is not listed: a count taken
         // for a list that is not kept would never be given back.
-        if self.offers.is_full() && !self.offers.contains_key(&ask) {
+        if self.pull.offers.is_full() && !self.pull.offers.contains_key(&ask) {
             return;
         }
-        let list = self.offers.entry_or_default(ask);
+        let list = self.pull.offers.entry_or_default(ask);
         if !list.contains(&peer) && list.len() < max_offers && slot.listed_count < max_listed {
             if list.push(peer) {
                 slot.listed_count += 1;
@@ -829,7 +1206,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         for index in bits.iter() {
             let ask = Ask::new(group, index);
             let mut remove_ask = false;
-            if let Some(list) = self.offers.get_mut(&ask) {
+            if let Some(list) = self.pull.offers.get_mut(&ask) {
                 if list.remove_item(&peer) {
                     if let Some(slot) = self.slots.get_mut(peer) {
                         slot.listed_count = slot.listed_count.saturating_sub(1);
@@ -838,9 +1215,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 remove_ask = list.is_empty();
             }
             if remove_ask {
-                self.offers.remove(&ask);
+                self.pull.offers.remove(&ask);
             }
-            self.promises.remove(ask, peer);
+            self.pull.promises.remove(ask, peer);
         }
         self.sends.cancel_asks(peer, group, bits);
     }
@@ -849,7 +1226,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// whose offers of the group name the index (`announcers(a)`). Their order
     /// is [`Self::announcer_rank`].
     pub fn announcers(&self, ask: Ask) -> impl Iterator<Item = PeerId> + '_ {
-        let listed = self.offers.get(&ask).map(|list| list.as_slice()).unwrap_or(&[]);
+        let listed = self.pull.offers.get(&ask).map(|list| list.as_slice()).unwrap_or(&[]);
         let others = self.pairs.offering(&ask.group).filter(move |q| {
             !listed.contains(q) &&
                 self.pairs.offered(&(*q, ask.group)).is_some_and(|b| b.has(ask.index))
@@ -861,7 +1238,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// list in its order, then the others by HMAC-SHA-256 of the ask and peer
     /// under `NodeConfig::order_key`, larger first (`seacast-lite.md` §6.1).
     fn announcer_rank(&self, ask: Ask, q: PeerId) -> (u64, u64, u64) {
-        let listed = self.offers.get(&ask).and_then(|list| list.iter().position(|&p| p == q));
+        let listed = self.pull.offers.get(&ask).and_then(|list| list.iter().position(|&p| p == q));
         match listed {
             Some(at) => (0, at as u64, 0),
             None => {
@@ -883,12 +1260,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     fn pick_announcer(&self, ask: Ask, free: impl Fn(PeerId) -> bool) -> Option<PeerId> {
         let free = || self.announcers(ask).filter(|&q| free(q));
         let untried = free()
-            .filter(|&q| !self.tried.contains(ask, q))
+            .filter(|&q| !self.pull.tried.contains(ask, q))
             .min_by_key(|&q| self.announcer_rank(ask, q));
         untried.or_else(|| {
             free().min_by(|&a, &b| {
-                let ta = self.tried.get(ask, a).unwrap_or(f64::NEG_INFINITY);
-                let tb = self.tried.get(ask, b).unwrap_or(f64::NEG_INFINITY);
+                let ta = self.pull.tried.get(ask, a).unwrap_or(f64::NEG_INFINITY);
+                let tb = self.pull.tried.get(ask, b).unwrap_or(f64::NEG_INFINITY);
                 ta.partial_cmp(&tb)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| self.announcer_rank(ask, a).cmp(&self.announcer_rank(ask, b)))
@@ -930,12 +1307,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
-        if self.promises.get(ask, peer) != Some(at_bits) {
+        if self.pull.promises.get(ask, peer) != Some(at_bits) {
             return;
         }
-        self.promises.remove(ask, peer);
+        self.pull.promises.remove(ask, peer);
         let now = env.now();
-        let park_ttl = catalog.params(ask.group.type_id).park_ttl;
+        let park_ttl = catalog.params(ask.group.type_id).pull.park_ttl;
         self.pairs.set_park((peer, ask.group), now + park_ttl);
     }
 
@@ -956,21 +1333,21 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let k = (ask.group, ask.index);
         let now = env.now();
         let untied = |q: &PeerId| !self.tied_to_root(*q, ask);
-        if self.last_resort_armed.contains(&k) ||
+        if self.pull.last_resort_armed.contains(&k) ||
             self.announcers(ask).filter(untied).any(|q| !self.parked(q, &ask.group, now))
         {
             return;
         }
-        let done_len = self.asked_parked.count(&k);
+        let done_len = self.pull.asked_parked.count(&k);
         let all_done =
-            self.announcers(ask).filter(untied).all(|q| self.asked_parked.contains(&k, q));
+            self.announcers(ask).filter(untied).all(|q| self.pull.asked_parked.contains(&k, q));
         if all_done {
             return;
         }
-        self.last_resort_armed.insert(k);
+        self.pull.last_resort_armed.insert(k);
         let factor = 1u64.checked_shl(done_len as u32).unwrap_or(u64::MAX);
         let t = ask.group.type_id;
-        let delay = catalog.params(t).promise * (factor as f64);
+        let delay = catalog.params(t).pull.promise * (factor as f64);
         env.schedule_after(delay, TimerEvent::AskParked(ask));
     }
 
@@ -982,7 +1359,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         C: ObjectCatalog<B>,
     {
         let k = (ask.group, ask.index);
-        self.last_resort_armed.remove(&k);
+        self.pull.last_resort_armed.remove(&k);
         if self.held(ask) ||
             self.groups
                 .get(&ask.group)
@@ -996,7 +1373,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let now = env.now();
         let prm = catalog.params(ask.group.type_id);
         let iwant_win = self.config.ask_window(prm);
-        if let Some(&(at, _)) = self.asked_at.get(&ask) {
+        if let Some(&(at, _)) = self.pull.asked_at.get(&ask) {
             if now - at < iwant_win {
                 return;
             }
@@ -1004,20 +1381,20 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // An announcer unparked meanwhile first, else one not asked while parked.
         let untied = |q: PeerId| !self.tied_to_root(q, ask);
         let unparked = |q: PeerId| untied(q) && !self.parked(q, &ask.group, now);
-        let unasked = |q: PeerId| untied(q) && !self.asked_parked.contains(&k, q);
+        let unasked = |q: PeerId| untied(q) && !self.pull.asked_parked.contains(&k, q);
         let any_unparked = self.announcers(ask).any(unparked);
         if !any_unparked && !self.announcers(ask).any(unasked) {
             return;
         }
         let cand = |q: PeerId| if any_unparked { unparked(q) } else { unasked(q) };
         let free = |q: PeerId| cand(q) && !self.outstanding(q, ask);
-        let room = |q: PeerId| free(q) && self.tried.has_room(ask, q);
+        let room = |q: PeerId| free(q) && self.pull.tried.has_room(ask, q);
         let Some(pick) = self.pick_announcer(ask, room) else {
             if self.announcers(ask).any(free) {
-                self.held_groups.insert(ask.group);
+                self.pull.held_groups.insert(ask.group);
             } else {
-                self.last_resort_armed.insert(k);
-                env.schedule_after(iwant_win + prm.retry_slack, TimerEvent::AskParked(ask));
+                self.pull.last_resort_armed.insert(k);
+                env.schedule_after(iwant_win + prm.pull.retry_slack, TimerEvent::AskParked(ask));
             }
             return;
         };
@@ -1026,7 +1403,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.enqueue(pick, Queued::from_want(want), false, env)
         {
             if self.parked(pick, &ask.group, now) {
-                self.asked_parked.insert(k, pick);
+                self.pull.asked_parked.insert(k, pick);
             }
         }
     }
@@ -1041,7 +1418,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         C: ObjectCatalog<B>,
     {
         let t = group.type_id;
-        if !catalog.params(t).refill_asks {
+        if !catalog.params(t).pull.refill_asks {
             return;
         }
         // A group that pulls no more has nothing to take up.
@@ -1049,16 +1426,16 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.groups.get(g).and_then(|r| r.stop_pull.as_ref()).copied() == Some(true)
         };
         if stopped(&group) {
-            self.held_groups.remove(&group);
+            self.pull.held_groups.remove(&group);
         }
-        let held = match self.held_groups.contains(&group) {
+        let held = match self.pull.held_groups.contains(&group) {
             true => Some(group),
-            false => self.held_groups.iter().find(|g| g.type_id == t).copied(),
+            false => self.pull.held_groups.iter().find(|g| g.type_id == t).copied(),
         };
         let Some(g) = held else {
             return;
         };
-        self.held_groups.remove(&g);
+        self.pull.held_groups.remove(&g);
         for a in self.ledger(&g, catalog) {
             self.retry_offer(a, env, catalog);
         }
@@ -1078,12 +1455,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     ) {
         let ask = Ask::new(group, index);
         if let Some(peer) = of_peer {
-            self.promises.remove(ask, peer);
+            self.pull.promises.remove(ask, peer);
             return;
         }
-        self.tried.remove_ask(ask);
-        self.promises.remove_ask(ask);
-        if let Some(list) = self.offers.remove(&ask) {
+        self.pull.tried.remove_ask(ask);
+        self.pull.promises.remove_ask(ask);
+        if let Some(list) = self.pull.offers.remove(&ask) {
             for p in list {
                 if let Some(slot) = self.slots.get_mut(p) {
                     slot.listed_count = slot.listed_count.saturating_sub(1);
@@ -1093,8 +1470,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let owed = |asked: &(Timestamp, PeerId)| {
             asked.1 != NO_PEER && sender.is_some_and(|sender| sender != asked.1)
         };
-        if !self.asked_at.get(&ask).is_some_and(owed) &&
-            let Some((_, of)) = self.asked_at.remove(&ask)
+        if !self.pull.asked_at.get(&ask).is_some_and(owed) &&
+            let Some((_, of)) = self.pull.asked_at.remove(&ask)
         {
             if let Some(rec) = self.groups.get_mut(&group) {
                 rec.asks_open = rec.asks_open.saturating_sub(1);
@@ -1103,7 +1480,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.pairs.sub_ask(&(of, group));
             }
         }
-        self.asked_parked.remove_key(&(group, index));
+        self.pull.asked_parked.remove_key(&(group, index));
         self.pairs.clear_offered(&group, index);
     }
 
@@ -1158,10 +1535,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
-        if self.asked_at.get(&ask).is_none_or(|asked| asked.1 != peer) {
+        if self.pull.asked_at.get(&ask).is_none_or(|asked| asked.1 != peer) {
             return;
         }
-        self.asked_at.remove(&ask);
+        self.pull.asked_at.remove(&ask);
         if let Some(rec) = self.groups.get_mut(&ask.group) {
             rec.asks_open = rec.asks_open.saturating_sub(1);
         }
@@ -1170,10 +1547,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     }
 
     pub(crate) fn close_promises_of_group(&mut self, group: &GroupId) {
-        self.promises.retain(|a, _, _| &a.group != group);
+        self.pull.promises.retain(|a, _, _| &a.group != group);
         // A group that pulls no more gives back the places its tries hold under
         // `max_asks_per_peer`, which would last until `OFFER_TTL`.
-        self.tried.retain(|a, _, _| &a.group != group);
-        self.asked_parked.retain_keys(|(of, _)| of != group);
+        self.pull.tried.retain(|a, _, _| &a.group != group);
+        self.pull.asked_parked.retain_keys(|(of, _)| of != group);
     }
 }
