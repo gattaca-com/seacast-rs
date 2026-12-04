@@ -750,8 +750,19 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.last_resort(ask, env, catalog);
             return;
         }
-        let Some(pick) = self.pick_announcer(ask, |q| cand(q) && !self.outstanding(q, ask)) else {
-            env.schedule_after(iwant_win + self.config.retry_slack, TimerEvent::RetryOffer(ask));
+        // An announcer at its bound is passed over for one with room. With none, the
+        // group waits for a place to free, as `may_ask` holds it.
+        let free = |q: PeerId| cand(q) && !self.outstanding(q, ask);
+        let room = |q: PeerId| free(q) && self.tried.has_room(ask, q);
+        let Some(pick) = self.pick_announcer(ask, room) else {
+            if self.announcers(ask).any(free) {
+                self.held_groups.insert(ask.group);
+            } else {
+                env.schedule_after(
+                    iwant_win + self.config.retry_slack,
+                    TimerEvent::RetryOffer(ask),
+                );
+            }
             return;
         };
         if self.may_ask(ask, pick, env, catalog) {
@@ -977,9 +988,15 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return;
         }
         let cand = |q: PeerId| if any_unparked { unparked(q) } else { unasked(q) };
-        let Some(pick) = self.pick_announcer(ask, |q| cand(q) && !self.outstanding(q, ask)) else {
-            self.last_resort_armed.insert(k);
-            env.schedule_after(iwant_win + self.config.retry_slack, TimerEvent::AskParked(ask));
+        let free = |q: PeerId| cand(q) && !self.outstanding(q, ask);
+        let room = |q: PeerId| free(q) && self.tried.has_room(ask, q);
+        let Some(pick) = self.pick_announcer(ask, room) else {
+            if self.announcers(ask).any(free) {
+                self.held_groups.insert(ask.group);
+            } else {
+                self.last_resort_armed.insert(k);
+                env.schedule_after(iwant_win + self.config.retry_slack, TimerEvent::AskParked(ask));
+            }
             return;
         };
         let want = Want::pull_ask(ask);
@@ -1092,5 +1109,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
     pub(crate) fn close_promises_of_group(&mut self, group: &GroupId) {
         self.promises.retain(|a, _, _| &a.group != group);
+        // A group that pulls no more gives back the places its tries hold under
+        // `max_asks_per_peer`, which would last until `OFFER_TTL`.
+        self.tried.retain(|a, _, _| &a.group != group);
+        self.asked_parked.retain_keys(|(of, _)| of != group);
     }
 }

@@ -46,15 +46,17 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
 
         // Offers taken in over the limits: what they name is asked for now, a group at
-        // a time. A group held again by a retry waits for the next heartbeat.
-        for _ in 0..self.held_groups.len() {
-            let next = self.held_groups.iter().next().copied();
-            let Some(g) = next else { break };
-            self.held_groups.remove(&g);
+        // a time. A group held again by a retry waits for the next heartbeat, and
+        // takes no other group's turn.
+        let spare = core::mem::replace(&mut self.held_spare, crate::PreallocSet::with_capacity(0));
+        let mut held = core::mem::replace(&mut self.held_groups, spare);
+        for &g in held.iter() {
             for a in self.ledger(&g) {
                 self.retry_offer(a, env, catalog);
             }
         }
+        held.clear();
+        self.held_spare = held;
 
         let now = env.now();
         self.expire_groups(env, deferred_store);

@@ -317,7 +317,8 @@ mod tests {
 
         while let DispatchOutcome::Send(_) = node.next_to_send(2, &mut env, &catalog) {}
 
-        // 5. Heartbeat and pace tick
+        // 5. Heartbeat and pace tick, with a group held for the heartbeat
+        node.held_groups.insert(GroupId::new(TYPE, [8u8; 32], 0));
         node.on_timer(TimerEvent::Heartbeat, &mut env, &mut catalog, &mut rng, &mut defer_store);
         node.on_timer(TimerEvent::PaceTick, &mut env, &mut catalog, &mut rng, &mut defer_store);
 

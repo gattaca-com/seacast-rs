@@ -97,6 +97,9 @@ pub struct SeacastNode<B> {
     /// Groups with offers taken in over the IHAVE limits: their asks are the
     /// next heartbeat's.
     pub(crate) held_groups: PreallocSet<GroupId>,
+    /// The heartbeat's other set of held groups: it takes up those held when
+    /// its pass begins while a retry holds a group again in this one.
+    pub(crate) held_spare: PreallocSet<GroupId>,
     /// The groups one heartbeat ends, while their state is removed in one pass
     /// a table.
     pub(crate) expiring: PreallocSet<GroupId>,
@@ -228,6 +231,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             retry_armed: PreallocSet::with_capacity(cap.max_asks),
             held_back: PreallocMap::with_capacity(cap.max_asks),
             held_groups: PreallocSet::with_capacity(2 * cap.max_groups),
+            held_spare: PreallocSet::with_capacity(2 * cap.max_groups),
             expiring: PreallocSet::with_capacity(2 * cap.max_groups),
             probe_asks: PreallocSet::with_capacity(cap.max_groups),
             probe_waiting: PeerSets::with_capacity(cap.max_groups, cap.max_peers),

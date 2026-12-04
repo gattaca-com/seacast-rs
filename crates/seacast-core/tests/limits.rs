@@ -21,6 +21,8 @@ struct Env {
     delivered: usize,
     /// `RetryOffer` timers armed, and penalties reported.
     retries: usize,
+    /// `AskParked` timers armed.
+    parked_retries: usize,
     penalties: usize,
     /// Peers whose writer is currently mid-write (`RuntimeEnv::is_writing`).
     writing: Vec<PeerId>,
@@ -33,8 +35,10 @@ impl RuntimeEnv<Vec<u8>> for Env {
         self.now
     }
     fn schedule_after(&mut self, _delay: f64, event: TimerEvent) {
-        if matches!(event, TimerEvent::RetryOffer(_)) {
-            self.retries += 1;
+        match event {
+            TimerEvent::RetryOffer(_) => self.retries += 1,
+            TimerEvent::AskParked(_) => self.parked_retries += 1,
+            _ => {}
         }
     }
     fn wake_writer(&mut self, peer: PeerId) {
@@ -305,6 +309,7 @@ impl World {
                 now: 1.0,
                 delivered: 0,
                 retries: 0,
+                parked_retries: 0,
                 penalties: 0,
                 writing: Vec::new(),
                 woken: Vec::new(),
@@ -939,6 +944,144 @@ fn the_asks_of_one_peer_are_bounded() {
     assert_eq!(world.node.tried.count_of(1), 0);
     assert_eq!(world.node.promises.count_of(1), 0);
     assert_eq!(world.node.tried.len(), per_peer);
+}
+
+/// A group that completes is asked for no more: the peer asked for its chunks
+/// gets its remaining places under `max_asks_per_peer` back at once, not after
+/// `OFFER_TTL`, also that of an index past the group's count asked for before
+/// its header, and keeps its asks for other groups.
+#[test]
+fn a_complete_group_frees_its_ask_places() {
+    // With no room for the pair's record, only the offer's list names the peer,
+    // and the group's count drops no try past it.
+    let mut config = NodeConfig { max_asks_per_peer: 6, ..NodeConfig::default() };
+    config.capacities.max_pairs = 1;
+    let mut world = World::with_config(config, Catalog::new(8, 4), 2, InterestKind::All);
+    let offer = |world: &mut World, g: GroupId, bits: Bitmap| {
+        let mut rpc = Rpc::default();
+        let _ = rpc.haves.push(Have::offer(g, bits));
+        world.rpc(1, rpc);
+    };
+    let (g, other) = (group(1), group(9));
+    offer(&mut world, other, Bitmap::singleton(0));
+    offer(&mut world, g, Bitmap::singleton(100));
+    offer(&mut world, g, Bitmap::all_bits(8));
+    assert_eq!(world.node.tried.count_of(1), 6);
+    let unasked: Vec<u32> =
+        (0..8).filter(|&i| world.node.tried.get(Ask { group: g, index: i }, 1).is_none()).collect();
+    for i in unasked {
+        world.rpc(2, chunk_rpc(chunk(g, i, [0; 32])));
+    }
+    assert_eq!(world.node.tried.count_of(1), 1);
+    assert!(world.node.tried.get(Ask { group: other, index: 0 }, 1).is_some());
+}
+
+/// A retry asks an announcer with room, not one at its `max_asks_per_peer`
+/// bound, and so does a last resort. With every announcer at its bound the
+/// group waits, with no timer, and the heartbeat after a place frees asks for
+/// it.
+#[test]
+fn a_retry_passes_over_an_announcer_at_its_bound() {
+    let config = NodeConfig { max_asks_per_peer: 1, ..NodeConfig::default() };
+    let mut world = World::with_config(config, Catalog::new(8, 8), 2, InterestKind::All);
+    let offer = |world: &mut World, peer: PeerId, g: GroupId| {
+        let mut rpc = Rpc::default();
+        let _ = rpc.haves.push(Have::offer(g, Bitmap::singleton(0)));
+        world.rpc(peer, rpc);
+    };
+    let fire = |world: &mut World, event: TimerEvent| {
+        let (env, catalog, rng, store) =
+            (&mut world.env, &mut world.catalog, &mut world.rng, &mut world.store);
+        world.node.on_timer(event, env, catalog, rng, store);
+    };
+    let asked = |world: &mut World, peer: PeerId, ask: Ask| {
+        let sent = world.drain(peer);
+        sent.iter()
+            .flat_map(|e| e.wants.iter())
+            .any(|w| w.group == ask.group && w.bits.has(ask.index))
+    };
+    offer(&mut world, 1, group(1));
+    assert!(asked(&mut world, 1, Ask { group: group(1), index: 0 }));
+
+    // Both offer a chunk of a new group before asking starts, peer 1 first.
+    world.catalog.params.start_delay = 1.0;
+    let ask = Ask { group: group(2), index: 0 };
+    offer(&mut world, 1, ask.group);
+    offer(&mut world, 2, ask.group);
+    world.env.now += 2.0;
+    fire(&mut world, TimerEvent::RetryOffer(ask));
+    assert!(asked(&mut world, 2, ask) && !asked(&mut world, 1, ask));
+
+    let later = Ask { group: group(3), index: 0 };
+    offer(&mut world, 1, later.group);
+    offer(&mut world, 2, later.group);
+    world.env.now += 2.0;
+    let retries = world.env.retries;
+    fire(&mut world, TimerEvent::RetryOffer(later));
+    assert_eq!(world.env.retries, retries);
+    assert!(!asked(&mut world, 1, later) && !asked(&mut world, 2, later));
+    world.rpc(2, chunk_rpc(chunk(ask.group, 0, [0; 32])));
+    world.heartbeat();
+    assert!(asked(&mut world, 2, later));
+
+    // Both parked for a fourth group, which a last resort asks for.
+    world.rpc(2, chunk_rpc(chunk(later.group, 0, [0; 32])));
+    let park = |world: &mut World, g: GroupId| {
+        let until = world.env.now + 60.0;
+        for peer in 1..=2 {
+            world.node.pairs.set_park((peer, g), until);
+            offer(world, peer, g);
+        }
+        world.env.now += 2.0;
+    };
+    let parked = Ask { group: group(4), index: 0 };
+    park(&mut world, parked.group);
+    fire(&mut world, TimerEvent::AskParked(parked));
+    assert!(asked(&mut world, 2, parked) && !asked(&mut world, 1, parked));
+
+    // And with both at their bound, the last resort waits for the heartbeat.
+    let last = Ask { group: group(5), index: 0 };
+    park(&mut world, last.group);
+    let parked_retries = world.env.parked_retries;
+    fire(&mut world, TimerEvent::AskParked(last));
+    assert_eq!(world.env.parked_retries, parked_retries);
+    assert!(!asked(&mut world, 1, last) && !asked(&mut world, 2, last));
+    world.rpc(2, chunk_rpc(chunk(parked.group, 0, [0; 32])));
+    world.heartbeat();
+    assert_eq!(world.env.parked_retries, parked_retries + 1);
+    fire(&mut world, TimerEvent::AskParked(last));
+    assert!(asked(&mut world, 2, last));
+}
+
+/// The heartbeat takes up each group held when it begins once: a group whose
+/// retry is held again takes no turn of another that can be asked for, and is
+/// taken up at a later heartbeat.
+#[test]
+fn a_group_held_again_takes_no_other_groups_turn() {
+    // Either of two held groups may be the set's first: each is held again in turn.
+    for (blocked, free) in [(group(3), group(4)), (group(4), group(3))] {
+        let config = NodeConfig { max_asks_per_peer: 1, ..NodeConfig::default() };
+        let mut world = World::with_config(config, Catalog::new(8, 8), 2, InterestKind::All);
+        let offer = |world: &mut World, peer: PeerId, g: GroupId| {
+            let mut rpc = Rpc::default();
+            let _ = rpc.haves.push(Have::offer(g, Bitmap::singleton(0)));
+            world.rpc(peer, rpc);
+        };
+        // Both peers at their bound, with a group each held for the heartbeat.
+        offer(&mut world, 1, group(1));
+        offer(&mut world, 2, group(2));
+        offer(&mut world, 1, blocked);
+        offer(&mut world, 2, free);
+        assert_eq!(world.node.tried.len(), 2);
+        // Peer 2's chunk comes, and its place frees; peer 1 stays at its bound.
+        world.rpc(2, chunk_rpc(chunk(group(2), 0, [0; 32])));
+        world.heartbeat();
+        assert!(world.node.tried.get(Ask { group: free, index: 0 }, 2).is_some());
+        // Once peer 1's place frees too, the group held again is asked for.
+        world.rpc(1, chunk_rpc(chunk(group(1), 0, [0; 32])));
+        world.heartbeat();
+        assert!(world.node.tried.get(Ask { group: blocked, index: 0 }, 1).is_some());
+    }
 }
 
 /// The records of every peer together stay within the table.
