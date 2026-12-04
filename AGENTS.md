@@ -22,6 +22,7 @@ Assume a very high bar for engineering quality.
 - **The core is domain-agnostic.** `seacast-core` knows a chunk's type, group, index and an opaque frame. It knows nothing of blocks, slots, bids, payloads or any concrete object type, and it has no clock but the host's. Do not add domain names, constants or rules to it.
 - **The codec is networking mechanics only.** `seacast-codec` holds segmentation, the segment descriptor, Reed-Solomon, Merkle, SHA-256, Snappy. `SegmentedCodec` is the `TypeCodec` of a segmented type. No domain logic.
 - **Everything domain-specific lives in `seacast-sim`:** the type ids, the payload catalog and its host, the simulator.
+- **How an object is disseminated is its type's** (`TypeParams`): push, offer, ask, serve, lifetimes, the heartbeat's period and its budgets. `NodeConfig` holds what is the node's alone: its uplink, the window, the order of writes, the cards and the bounds that size tables. Put a new setting where its concern is, and count by peer and type what a type bounds by heartbeat (`Peer::beats`). The types' heartbeats share one timer (`next_beat`, `heartbeat_delay`): work counted in heartbeats takes the types of the beat, and a lifetime in seconds ends at any beat.
 - **Three traits, three concerns.** `TypeCodec` (frame layout and the checks that need only the chunk), `Domain` (whether a group is authentic, and its deadline), `Policy` (types, interest, duty, parameters). Keep a new rule in the trait whose concern it is.
 - **Sans-io and single-threaded.** `SeacastNode` never blocks, spawns nothing and holds no lock. All I/O, timers, randomness and buffers come through `RuntimeEnv` and the other host traits.
 - **No allocation after `SeacastNode::new`.** Every table is sized once from `CapacityConfig`. A test in `crates/seacast-core/src/lib.rs` counts allocations.
@@ -41,6 +42,7 @@ Assume a very high bar for engineering quality.
 | `crates/seacast-codec` | the codec of segmented and standalone types |
 | `crates/seacast-gossipsub` | the gossipsub binding: control strings, the payload's codec, a received `RPC` in parts |
 | `crates/seacast-waggle` | the Waggle binding: the message encoding, Waggle's framing, the messages in `ObjectPieces` |
+| `crates/seacast-woof` | the WOOF binding: HAVE and WANT as the `ProofChunkMetadata` of EIP-8529 on a Waggle topic, whose stream is the JOIN and the GRAFT; the object ID and the piece are the host's |
 | `crates/seacast-sim` | the domain: type ids, the payload catalog, the discrete-event simulator |
 
 The README's last section lists the modules of `seacast-core`.

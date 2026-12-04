@@ -36,6 +36,9 @@ impl GroupId {
 /// Peer identifier in the state machine.
 pub type PeerId = u64;
 
+/// No peer: every `PeerId` is below `CapacityConfig::max_peers`.
+pub(crate) const NO_PEER: PeerId = PeerId::MAX;
+
 /// A `PeerId` with the generation of its connection in the high 32 bits. The
 /// node gives it out with what comes back to it later (a timer, a chunk to
 /// verify), and takes nothing back for a connection that has closed since,
@@ -236,8 +239,12 @@ pub struct LinkFloor {
     pub diverse: bool,
 }
 
+/// `HEARTBEAT`: a type's default period, and the node's with no type joined.
+pub const HEARTBEAT: f64 = 0.700;
+
 /// Per-object-type protocol parameters (`seacast.md` §1.1 `TypeParams`,
-/// §6.3).
+/// §6.3), and the settings of `seacast-lite.md` §8.3 that say how an object
+/// is disseminated: those are the node's in the specification.
 #[derive(Debug, Clone)]
 pub struct TypeParams {
     /// Number of colours of the push relation (`M`, `[D10]`).
@@ -270,6 +277,11 @@ pub struct TypeParams {
     /// Whether chunks of this type are pushed eagerly (`EAGER`; `false` for
     /// rows).
     pub eager: bool,
+    /// Seconds from a group's first chunk during which a chunk of it is
+    /// pushed as it is forwarded or rebuilt; past them it is offered. The
+    /// group's source pushes whatever this is. Infinite: no bound. Not in
+    /// the specification.
+    pub push_phase: f64,
     /// Whether rebuilt chunks are pushed using source per-chunk budget `R_NODE`
     /// (`REPAIR_BUDGET`, `[D4]`).
     pub repair_budget: bool,
@@ -281,6 +293,18 @@ pub struct TypeParams {
     pub start_delay: f64,
     /// Maximum chunks served per peer and group (`SERVE_LIMIT`, `R6`).
     pub serve_limit: usize,
+    /// Most indices of one group asked of one peer at a time. An ask counts
+    /// from when it is made until its chunk comes from that peer, its window
+    /// ends at a heartbeat, or it is made of another peer. A chunk that
+    /// comes from another peer first does not free the place: the peer asked
+    /// has the ask to serve. An ask over it waits as one
+    /// over `max_asks_per_peer` does. Not in the specification.
+    pub ask_limit: usize,
+    /// Base ask window in seconds (`IWANT_WINDOW = 0.200s`, `[c5]`), which a
+    /// node of low uplink stretches (`NodeConfig::ask_window`).
+    pub ask_window: f64,
+    /// Retry slack added to `IWANT_WINDOW` (`RETRY_SLACK = 0.005s`, `[c5]`).
+    pub retry_slack: f64,
     /// Seconds after a PRUNE this node receives during which it does not graft
     /// that peer again for the relation the PRUNE named (`PRUNE_BACKOFF`).
     pub prune_backoff: f64,
@@ -314,163 +338,34 @@ pub struct TypeParams {
     pub repair_reask: bool,
     /// Optional fraud-proof evidence object type (`EVIDENCE`, `[D6]`).
     pub evidence: Option<TypeId>,
-    /// Most indices a group of this type has, before its count is known: a
-    /// WANT's index bound (`MAX_INDICES`, `seacast.md` §4.5) and
-    /// [`CapacityConfig::size_for`]'s.
-    pub max_indices: u32,
-    /// Most groups of this type the domain takes in one of its slots. Not in
-    /// the specification: read by [`CapacityConfig::size_for`] only.
-    pub max_groups_per_slot: u32,
-}
-
-impl Default for TypeParams {
-    /// Tier 4 parameters (`seacast.md` §6.1).
-    fn default() -> Self {
-        Self {
-            m: 1,
-            f_lo: 6,
-            f_hi: 12,
-            d_out: 8,
-            d_out_fast: 8,
-            d_out_max: 12,
-            symmetric: false,
-            host_relations: false,
-            cover_high: 1,
-            announce_extra: AnnounceWidth::Sample,
-            eager: true,
-            repair_budget: false,
-            defer_window: 1.0,
-            start_delay: 0.0,
-            serve_limit: usize::MAX,
-            prune_backoff: 12.0,
-            sample_retry: 2.0,
-            sample_retry2: 0.5,
-            route_hops: 1,
-            forward_limit: 1,
-            max_relations: 256,
-            promise: 0.400,
-            repair_sample: None,
-            sample_wait: 0.0,
-            repair_reask: false,
-            evidence: None,
-            max_indices: crate::bitmap::MAX_BITMAP_BITS as u32,
-            max_groups_per_slot: 4,
-        }
-    }
-}
-
-/// Node-wide protocol configuration and card switches (`seacast-lite.md` §8.3,
-/// `seacast.md` §6.3).
-#[derive(Debug, Clone)]
-pub struct NodeConfig {
     /// Base push degree (`R = 2` with erasure coding, `3` uncoded).
     pub r: usize,
     /// Fast uplink push degree (`R_FAST = 6`, `[c17]`).
     pub r_fast: usize,
-    /// Threshold uplink in bits/sec for `R_FAST` (`FAST_UPLINK = 500 Mbps`,
-    /// `[c17]`).
-    pub fast_uplink_bps: f64,
-    /// Configured node uplink in bits/sec (`UPLINK`).
-    pub uplink_bps: f64,
-    /// Threshold uplink in bits/sec for striped source publishing
-    /// (`STRIPE_UPLINK = 1 Gbps`, `[c13]`).
-    pub stripe_uplink_bps: f64,
-    /// Scaling factor applied when computing byte window from uplink.
-    pub window_scale: f64,
-    /// Base ask window in seconds (`IWANT_WINDOW = 0.200s`, `[c5]`).
-    pub iwant_window: f64,
-    /// Retry slack added to `IWANT_WINDOW` (`RETRY_SLACK = 0.005s`, `[c5]`).
-    pub retry_slack: f64,
-    /// Uplink threshold below which `IWANT_WINDOW` stretches (`ASK_UPLINK = 50
-    /// Mbps`, §4.13).
-    pub ask_uplink_bps: f64,
-    /// Park duration in seconds (`PARK_TTL = 30.0s`, `[c5]`).
-    pub park_ttl: f64,
-    /// Offer lifetime in seconds (`OFFER_TTL = 30.0s`, §8.1).
-    pub offer_ttl: f64,
+    /// When a source offers its chunks (`SOURCE_OFFERS`).
+    pub source_offers: SourceOffers,
+    /// The most peers a chunk is offered to as it is forwarded, and a group
+    /// as it is published, sampled when there are more. Heartbeat gossip and
+    /// rebuilt chunks are not bounded by it. Not in the specification.
+    pub offer_peers: usize,
+    /// `[P4]`: Merge source holdings still waiting in the urgent queue
+    /// (`MERGE_HOLDINGS`, §4.2).
+    pub merge_holdings: bool,
     /// Proof guard grace period in seconds (`GUARD_GRACE = 0.200s`, `[c16]`).
     pub guard_grace: f64,
     /// Projection fan-in factor (`FAN_IN = 2`, `[c12]`).
     pub fan_in: u32,
-    /// Reference RTT in seconds for window sizing (`RTT_REF = 0.112s`,
-    /// `[c14]`).
-    pub rtt_ref: f64,
-    /// Target queue delay in seconds for window sizing (`TARGET = 0.020s`,
-    /// `[c14]`).
-    pub target_delay: f64,
-    /// Reference chunk size in bytes (`CHUNK_BYTES = 12_000`, `[c14]`).
-    pub chunk_bytes: usize,
-    /// Window slot/byte timeout in seconds (`WINDOW_TIMEOUT = 0.500s`,
-    /// `[c14]`).
-    pub window_timeout: f64,
-    /// Heartbeat period in seconds (`HEARTBEAT = 0.700s`).
-    pub heartbeat: f64,
-    /// Secret of this node's HMAC-SHA-256 order of the announcers beyond an
-    /// ask's list, drawn by the host at start and never sent (`seacast-lite.md`
-    /// §6.1).
-    pub order_key: Bytes32,
-    /// Minimum non-related gossip peers (`D_LAZY = 6`).
-    pub d_lazy: usize,
-    /// Fraction of non-related eligible peers sampled for gossip
-    /// (`GOSSIP_FACTOR = 0.25`).
-    pub gossip_factor: f64,
-    /// Maximum answers served per chunk ID per peer (`GOSSIP_RETRANSMISSION =
-    /// 3`).
-    pub gossip_retransmission: usize,
-    /// Maximum offer-bearing RPCs handled immediately per peer per heartbeat
-    /// (`MAX_IHAVE_MESSAGES`).
-    pub max_ihave_messages: usize,
-    /// Maximum asks sent in immediate reply to a peer's offers per heartbeat
-    /// (`MAX_IHAVE_LENGTH`).
-    pub max_ihave_length: usize,
-    /// Maximum chunk ids taken per peer per heartbeat as not wanted
-    /// ([`SeacastNode::note_unwanted`](crate::SeacastNode::note_unwanted)).
-    pub max_unwanted_ids: usize,
-    /// Chunks served to one peer's asks per heartbeat, over all groups,
-    /// excluding answers on our own written offers and claim probes
-    /// (`SERVE_BUDGET`, `seacast.md` §4.5, §6.3).
-    pub max_served_per_heartbeat: usize,
-    /// A sampler's second-phase asks in flight per scope across all sampled
-    /// types (`SAMPLE_OUTSTANDING`, `seacast.md` §4.10, §6.3). At least 1.
-    pub sample_outstanding: usize,
-    /// Holding entry lifetime in heartbeats (`HAVE_TTL = 3`).
-    pub have_ttl: u32,
-    /// Push entry lifetime in heartbeats (`PUSH_TTL = 6`).
-    pub push_ttl: u32,
-    /// Group active lifetime in seconds after last chunk or completion
-    /// (`GROUP_TTL`).
-    pub group_ttl: f64,
-    /// Seconds an expired group's tombstone is kept: what the group's id is
-    /// refused for.
-    pub tombstone_ttl: f64,
-    /// Maximum pending (unauthenticated) groups tracked per peer
-    /// (`MAX_PENDING_GROUPS`, §8.2).
-    pub max_pending_groups: usize,
-    /// Maximum asks with a tried record, and with an open promise, per peer
-    /// (one group's indices). Not in the specification.
-    pub max_asks_per_peer: usize,
-    /// Maximum announcers in the ordered offer list per ask (`16`, §6.1, §8.2).
-    pub max_offers_per_ask: usize,
-    /// Maximum ordered offer lists a single peer may appear in (`256`, §6.1,
-    /// §8.2).
-    pub max_listed_per_peer: usize,
-    /// Card 8: Cancel queued chunk if peer now holds it (`CANCEL`).
-    pub cancel_enabled: bool,
-    /// Card 9: Rarest-first pop from normal queue (`RAREST`).
-    pub rarest_enabled: bool,
-    /// Card 12: Skip unsolicited push when peer is projected to reach K
-    /// (`PROJECT`).
-    pub project_enabled: bool,
-    /// Card 14: Congestion window enabled (`W_BYTES`).
-    pub window_enabled: bool,
-    /// Card 15: Paced heartbeat gossip (`PACED`).
-    pub paced_gossip: bool,
+    /// A chunk is written to a peer once, pushed or served: a second write
+    /// of it is dropped at the write (`sent_to`). Off, a chunk pushed to a
+    /// peer is also served to it. Not in the specification.
+    pub send_once: bool,
     /// The node follows what the host tells of its links
-    /// (`SeacastNode::set_link_slow`). A chunk is pushed to the peers on
-    /// links not slow, up to `r_fast` of them, before any on a slow link,
-    /// and to `r` peers at the least. A peer on a slow link is offered no
-    /// more of a coded group than `slow_offer_pct`, and is asked for no more
-    /// than the node lacks to `slow_ask_pct`. Off, links are not told apart.
+    /// (`SeacastNode::set_link_slow`) for this type. A chunk is pushed to
+    /// the peers on links not slow, up to `r_fast` of them, before any on a
+    /// slow link, and to `r` peers at the least. A peer on a slow link is
+    /// offered no more of a coded group than `slow_offer_pct`, and is asked
+    /// for no more than the node lacks to `slow_ask_pct`. Off, links are not
+    /// told apart.
     pub link_adaptive: bool,
     /// The share of a coded group's `N`, in percent, a peer on a slow link
     /// is pushed up to, counting what it is known to hold; past it the
@@ -495,23 +390,198 @@ pub struct NodeConfig {
     /// ask: what is asked past the need arrives after the group is complete.
     /// Not in the specification.
     pub cap_asks: bool,
-    /// An ask held back by a bound (`max_asks_per_peer`, the tables) is taken
-    /// up again when a chunk arrives and frees room, a group a chunk, and
-    /// not only at the heartbeat. For a host that sets `max_asks_per_peer`
-    /// low to pace its asks: the bound then follows the answers. Not in the
-    /// specification.
+    /// An ask held back by a bound (`ask_limit`, `max_asks_per_peer`, the
+    /// tables) is taken up again when a chunk arrives and frees room, a
+    /// group a chunk, and not only at the heartbeat. For a host that sets a
+    /// bound low to pace its asks: the bound then follows the answers. Not
+    /// in the specification.
     pub refill_asks: bool,
-    /// The most peers a chunk is offered to as it is forwarded, and a group
-    /// as it is published, sampled when there are more. Heartbeat gossip and
-    /// rebuilt chunks are not bounded by it. Not in the specification.
-    pub offer_peers: usize,
+    /// Of the indices the node may ask for, those the fewest peers announced
+    /// are asked for first: at an offer, and where a group's asks are taken
+    /// up again. Off, in a random order at an offer and by index after. Not
+    /// in the specification.
+    pub rarest_asks: bool,
+    /// Park duration in seconds (`PARK_TTL = 30.0s`, `[c5]`).
+    pub park_ttl: f64,
+    /// Offer lifetime in seconds (`OFFER_TTL = 30.0s`, §8.1).
+    pub offer_ttl: f64,
+    /// Group active lifetime in seconds after last chunk or completion
+    /// (`GROUP_TTL`).
+    pub group_ttl: f64,
+    /// Seconds an expired group's tombstone is kept: what the group's id is
+    /// refused for.
+    pub tombstone_ttl: f64,
+    /// Heartbeat period in seconds (`HEARTBEAT = 0.700s`). The types whose
+    /// heartbeat is due run at one firing of the node's one heartbeat timer
+    /// (`SeacastNode::heartbeat_delay`). To the nanosecond.
+    pub heartbeat: f64,
+    /// Holding entry lifetime in heartbeats (`HAVE_TTL = 3`).
+    pub have_ttl: u32,
+    /// Push entry lifetime in heartbeats (`PUSH_TTL = 6`).
+    pub push_ttl: u32,
+    /// Minimum non-related gossip peers (`D_LAZY = 6`).
+    pub d_lazy: usize,
+    /// Fraction of non-related eligible peers sampled for gossip
+    /// (`GOSSIP_FACTOR = 0.25`).
+    pub gossip_factor: f64,
+    /// Maximum answers served per chunk ID per peer (`GOSSIP_RETRANSMISSION =
+    /// 3`).
+    pub gossip_retransmission: usize,
+    /// Maximum RPCs that bear an offer of this type handled immediately per
+    /// peer per heartbeat (`MAX_IHAVE_MESSAGES`).
+    pub max_ihave_messages: usize,
+    /// Maximum asks sent in immediate reply to a peer's offers of this type
+    /// per heartbeat (`MAX_IHAVE_LENGTH`).
+    pub max_ihave_length: usize,
+    /// Chunks of this type served to one peer's asks per heartbeat, over all
+    /// its groups, excluding answers on our own written offers and claim
+    /// probes (`SERVE_BUDGET`, `seacast.md` §4.5, §6.3).
+    pub max_served_per_heartbeat: usize,
+    /// Most indices a group of this type has, before its count is known: a
+    /// WANT's index bound (`MAX_INDICES`, `seacast.md` §4.5) and
+    /// [`CapacityConfig::size_for`]'s.
+    pub max_indices: u32,
+    /// Most groups of this type the domain takes in one of its slots. Not in
+    /// the specification: read by [`CapacityConfig::size_for`] only.
+    pub max_groups_per_slot: u32,
+}
+
+impl Default for TypeParams {
+    /// Tier 4 parameters (`seacast.md` §6.1).
+    fn default() -> Self {
+        Self {
+            m: 1,
+            f_lo: 6,
+            f_hi: 12,
+            d_out: 8,
+            d_out_fast: 8,
+            d_out_max: 12,
+            symmetric: false,
+            host_relations: false,
+            cover_high: 1,
+            announce_extra: AnnounceWidth::Sample,
+            eager: true,
+            push_phase: f64::INFINITY,
+            repair_budget: false,
+            defer_window: 1.0,
+            start_delay: 0.0,
+            serve_limit: usize::MAX,
+            ask_limit: usize::MAX,
+            ask_window: 0.200,
+            retry_slack: 0.005,
+            prune_backoff: 12.0,
+            sample_retry: 2.0,
+            sample_retry2: 0.5,
+            route_hops: 1,
+            forward_limit: 1,
+            max_relations: 256,
+            promise: 0.400,
+            repair_sample: None,
+            sample_wait: 0.0,
+            repair_reask: false,
+            evidence: None,
+            r: 2,
+            r_fast: 6,
+            source_offers: SourceOffers::Ack,
+            offer_peers: usize::MAX,
+            merge_holdings: false,
+            guard_grace: 0.200,
+            fan_in: 2,
+            send_once: false,
+            link_adaptive: false,
+            slow_push_pct: 100,
+            fast_push_pct: 100,
+            slow_offer_pct: 50,
+            slow_ask_pct: 50,
+            cap_asks: false,
+            refill_asks: false,
+            rarest_asks: false,
+            park_ttl: 30.0,
+            offer_ttl: 30.0,
+            group_ttl: 30.0,
+            tombstone_ttl: 30.0,
+            heartbeat: HEARTBEAT,
+            have_ttl: 3,
+            push_ttl: 6,
+            d_lazy: 6,
+            gossip_factor: 0.25,
+            gossip_retransmission: 3,
+            max_ihave_messages: 128,
+            max_ihave_length: 2 * crate::bitmap::MAX_BITMAP_BITS,
+            max_served_per_heartbeat: 2 * crate::bitmap::MAX_BITMAP_BITS,
+            max_indices: crate::bitmap::MAX_BITMAP_BITS as u32,
+            max_groups_per_slot: 4,
+        }
+    }
+}
+
+/// What is the node's alone: its uplink, the window, the order of its writes,
+/// the card switches and the bounds that size its tables (`seacast-lite.md`
+/// §8.3, `seacast.md` §6.3). How an object is disseminated is its type's
+/// ([`TypeParams`]).
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    /// Threshold uplink in bits/sec for `R_FAST` (`FAST_UPLINK = 500 Mbps`,
+    /// `[c17]`).
+    pub fast_uplink_bps: f64,
+    /// Configured node uplink in bits/sec (`UPLINK`).
+    pub uplink_bps: f64,
+    /// Threshold uplink in bits/sec for striped source publishing
+    /// (`STRIPE_UPLINK = 1 Gbps`, `[c13]`).
+    pub stripe_uplink_bps: f64,
+    /// Scaling factor applied when computing byte window from uplink.
+    pub window_scale: f64,
+    /// Uplink threshold below which `IWANT_WINDOW` stretches (`ASK_UPLINK = 50
+    /// Mbps`, §4.13).
+    pub ask_uplink_bps: f64,
+    /// Reference RTT in seconds for window sizing (`RTT_REF = 0.112s`,
+    /// `[c14]`).
+    pub rtt_ref: f64,
+    /// Target queue delay in seconds for window sizing (`TARGET = 0.020s`,
+    /// `[c14]`).
+    pub target_delay: f64,
+    /// Reference chunk size in bytes (`CHUNK_BYTES = 12_000`, `[c14]`).
+    pub chunk_bytes: usize,
+    /// Window slot/byte timeout in seconds (`WINDOW_TIMEOUT = 0.500s`,
+    /// `[c14]`).
+    pub window_timeout: f64,
+    /// Secret of this node's HMAC-SHA-256 order of the announcers beyond an
+    /// ask's list, drawn by the host at start and never sent (`seacast-lite.md`
+    /// §6.1).
+    pub order_key: Bytes32,
+    /// Maximum chunk ids of one type taken per peer per heartbeat as not wanted
+    /// ([`SeacastNode::note_unwanted`](crate::SeacastNode::note_unwanted)).
+    pub max_unwanted_ids: usize,
+    /// A sampler's second-phase asks in flight per scope across all sampled
+    /// types (`SAMPLE_OUTSTANDING`, `seacast.md` §4.10, §6.3). At least 1.
+    pub sample_outstanding: usize,
+    /// Maximum pending (unauthenticated) groups tracked per peer
+    /// (`MAX_PENDING_GROUPS`, §8.2).
+    pub max_pending_groups: usize,
+    /// Maximum asks with a tried record, and with an open promise, per peer
+    /// (one group's indices). Not in the specification.
+    pub max_asks_per_peer: usize,
+    /// Maximum announcers in the ordered offer list per ask (`16`, §6.1, §8.2).
+    pub max_offers_per_ask: usize,
+    /// Maximum ordered offer lists a single peer may appear in (`256`, §6.1,
+    /// §8.2).
+    pub max_listed_per_peer: usize,
+    /// Card 8: Cancel queued chunk if peer now holds it (`CANCEL`).
+    pub cancel_enabled: bool,
+    /// Card 9: Rarest-first pop from normal queue (`RAREST`).
+    pub rarest_enabled: bool,
+    /// Card 12: Skip unsolicited push when peer is projected to reach K
+    /// (`PROJECT`).
+    pub project_enabled: bool,
+    /// Card 14: Congestion window enabled (`W_BYTES`).
+    pub window_enabled: bool,
+    /// Card 15: Paced heartbeat gossip (`PACED`).
+    pub paced_gossip: bool,
     /// The node pushes nothing, at publish, forward or rebuild, whatever its
-    /// types' `eager`: every chunk is offered. It is for the host to tell its
-    /// peers, so that they push nothing to it. Not in the specification.
+    /// types' `eager`: every chunk is offered. Its peers push to it as to
+    /// any other. Not in the specification.
     #[cfg(feature = "pull-only")]
     pub pull_only: bool,
-    /// When a source offers its chunks (`SOURCE_OFFERS`).
-    pub source_offers: SourceOffers,
     /// Card 16: Furthest-behind-first target selection with proof guard.
     pub card16_enabled: bool,
     /// Card 17: Fast uplink class uses `R_FAST`.
@@ -519,9 +589,6 @@ pub struct NodeConfig {
     /// Card 13: Striped publishing at source when `uplink_bps >=
     /// stripe_uplink_bps`.
     pub card13_enabled: bool,
-    /// `[P4]`: Merge source holdings still waiting in the urgent queue
-    /// (`MERGE_HOLDINGS`, §4.2).
-    pub merge_holdings: bool,
     /// Option (`ANSWERS_FIRST`, §4.12): Send solicited answers before pushes
     /// (after own chunks).
     pub answers_first: bool,
@@ -632,40 +699,69 @@ impl CapacityConfig {
     }
 }
 
+impl TypeParams {
+    /// A type disseminated as EIP-8529 recommends: every peer on the type's
+    /// topic is in its relation, which the host keeps. A group's source
+    /// pushes a chunk to `PUSH_PEERS = 2` peers whatever their links, and
+    /// tells every peer what it holds at publish; no other node pushes
+    /// (`PUSH_PHASE = 0`), so a peer of a coded group is pushed to as one
+    /// with no second sender (`fan_in`). An index is asked for as soon as
+    /// it is offered (`REQUEST_DELAY = 0`), the rarest first, one of a
+    /// group of a peer at a time (`MAX_REQUESTS_PER_PEER = 1`), and the
+    /// next as a chunk comes. It is asked of another peer after
+    /// `REQUEST_TIMEOUT` and `REQUEST_TIMEOUT_PER_BYTE` for each of
+    /// `chunk_bytes`, the type's largest chunk; a peer that does not answer is
+    /// asked again like any other. A chunk asked for is served at once, and
+    /// a chunk is written to a peer once, pushed or served (`send_once`). What
+    /// the EIP leaves to the node is the default's, and the type's index
+    /// and group counts stay the host's to set.
+    pub fn woof(chunk_bytes: usize) -> Self {
+        let ask_window = 0.500 + 16e-6 * chunk_bytes as f64;
+        Self {
+            host_relations: true,
+            announce_extra: AnnounceWidth::AllJoined,
+            eager: true,
+            push_phase: 0.0,
+            r: 2,
+            r_fast: 2,
+            // Only the source pushes: a peer has no second sender to count on.
+            fan_in: 1,
+            send_once: true,
+            link_adaptive: false,
+            source_offers: SourceOffers::Publish,
+            start_delay: 0.0,
+            serve_limit: usize::MAX,
+            ask_limit: 1,
+            ask_window,
+            refill_asks: true,
+            rarest_asks: true,
+            // A peer that does not answer within the window is not parked.
+            promise: ask_window,
+            park_ttl: 0.0,
+            gossip_retransmission: 1,
+            max_ihave_messages: usize::MAX,
+            max_ihave_length: usize::MAX,
+            max_served_per_heartbeat: usize::MAX,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
-            r: 2,
-            r_fast: 6,
             fast_uplink_bps: 500e6,
             uplink_bps: 50e6,
             stripe_uplink_bps: 1000e6,
             window_scale: 1.0,
-            iwant_window: 0.200,
-            retry_slack: 0.005,
             ask_uplink_bps: 50e6,
-            park_ttl: 30.0,
-            offer_ttl: 30.0,
-            guard_grace: 0.200,
-            fan_in: 2,
             rtt_ref: 0.112,
             target_delay: 0.020,
             chunk_bytes: 12_000,
             window_timeout: 0.500,
-            heartbeat: 0.700,
             order_key: [0; 32],
-            d_lazy: 6,
-            gossip_factor: 0.25,
-            gossip_retransmission: 3,
-            max_ihave_messages: 128,
-            max_ihave_length: 2 * crate::bitmap::MAX_BITMAP_BITS,
             max_unwanted_ids: 2 * crate::bitmap::MAX_BITMAP_BITS,
-            max_served_per_heartbeat: 2 * crate::bitmap::MAX_BITMAP_BITS,
             sample_outstanding: 4,
-            have_ttl: 3,
-            push_ttl: 6,
-            group_ttl: 30.0,
-            tombstone_ttl: 30.0,
             max_pending_groups: 64,
             max_asks_per_peer: crate::bitmap::MAX_BITMAP_BITS,
             max_offers_per_ask: 16,
@@ -675,21 +771,11 @@ impl Default for NodeConfig {
             project_enabled: true,
             window_enabled: true,
             paced_gossip: true,
-            link_adaptive: false,
-            slow_push_pct: 100,
-            fast_push_pct: 100,
-            slow_offer_pct: 50,
-            slow_ask_pct: 50,
-            cap_asks: false,
-            refill_asks: false,
-            offer_peers: usize::MAX,
             #[cfg(feature = "pull-only")]
             pull_only: false,
-            source_offers: SourceOffers::Ack,
             card16_enabled: true,
             card17_enabled: true,
             card13_enabled: true,
-            merge_holdings: false,
             answers_first: false,
             capacities: CapacityConfig::default(),
         }
@@ -697,14 +783,14 @@ impl Default for NodeConfig {
 }
 
 impl NodeConfig {
-    /// Effective per-chunk push budget for this node (`R_NODE` in
+    /// Effective per-chunk push budget of this node for a type (`R_NODE` in
     /// `seacast-lite.md` §5.2 `[c17]`).
     #[inline]
-    pub fn r_node(&self) -> usize {
+    pub fn r_node(&self, prm: &TypeParams) -> usize {
         if self.card17_enabled && self.uplink_bps >= self.fast_uplink_bps {
-            self.r_fast
+            prm.r_fast
         } else {
-            self.r
+            prm.r
         }
     }
 
@@ -724,11 +810,11 @@ impl NodeConfig {
         (self.ask_uplink_bps / self.uplink_bps).max(1.0)
     }
 
-    /// Effective ask window in seconds (`IWANT_WINDOW * ask_scale()`,
-    /// `seacast.md` §4.13).
+    /// Effective ask window of a type in seconds (`IWANT_WINDOW *
+    /// ask_scale()`, `seacast.md` §4.13).
     #[inline]
-    pub fn scaled_iwant_window(&self) -> f64 {
-        self.iwant_window * self.ask_scale()
+    pub fn ask_window(&self, prm: &TypeParams) -> f64 {
+        prm.ask_window * self.ask_scale()
     }
 
     /// Node-wide congestion window in slots (`W` in `seacast-lite.md` §7.1

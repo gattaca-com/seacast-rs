@@ -1087,8 +1087,9 @@ pub fn run_simulation(cfg: SimConfig) -> SimReport {
                     let def_store = deferred_stores.get_mut(&nid).unwrap();
                     node.on_timer(timer_ev, &mut env, cat, rng, def_store);
                 }
-                if is_hb && now + 0.700 <= 8.0 {
-                    schedule(&mut heap, now + 0.700, nid, SimAction::Timer(TimerEvent::Heartbeat));
+                let next = now + nodes[&nid].heartbeat_delay();
+                if is_hb && next <= 8.0 {
+                    schedule(&mut heap, next, nid, SimAction::Timer(TimerEvent::Heartbeat));
                 }
             }
             SimAction::DecodeComplete(g) => {
@@ -1221,13 +1222,13 @@ pub fn run_simulation(cfg: SimConfig) -> SimReport {
 
     // 6. Verify invariants: Duty budget, Cross-fill (R4), and Completion
     let mut violations_duty_budget = 0usize;
-    for (&(nid, _, _), &count) in &eager_pushes {
-        if count > nodes[&nid].config.r_node() {
+    for (&(nid, g, _), &count) in &eager_pushes {
+        if count > nodes[&nid].config.r_node(catalogs[&nid].params(g.type_id)) {
             violations_duty_budget += 1;
         }
     }
-    for (&(nid, _, _), &count) in &source_pushes {
-        if count > nodes[&nid].config.r {
+    for (&(nid, g, _), &count) in &source_pushes {
+        if count > catalogs[&nid].params(g.type_id).r {
             violations_duty_budget += 1;
         }
     }

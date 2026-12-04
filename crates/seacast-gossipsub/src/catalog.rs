@@ -84,6 +84,9 @@ pub struct PayloadCatalog<Host, C> {
     pub codec: C,
     pub params: TypeParams,
     pub join: Join,
+    /// Off: the node does not run the topic, which keeps its place and its
+    /// id in [`TopicCatalogs`]. Read there only.
+    pub joined: bool,
 }
 
 impl<Host: PayloadHost, C> PayloadCatalog<Host, C> {
@@ -94,7 +97,13 @@ impl<Host: PayloadHost, C> PayloadCatalog<Host, C> {
 
     /// The catalog of the topic of `object_type`, `codec` its codec.
     pub fn of(object_type: TypeId, host: Host, codec: C, fork_digest: ForkDigest) -> Self {
-        Self { host, codec, params: payload_params(), join: topic_join(object_type, fork_digest) }
+        Self {
+            host,
+            codec,
+            params: payload_params(),
+            join: topic_join(object_type, fork_digest),
+            joined: true,
+        }
     }
 }
 
@@ -206,7 +215,7 @@ impl<Host: PayloadHost, C> Policy for TopicCatalogs<Host, C> {
 
     fn joined_types(&self) -> InlineVec<TypeId, MAX_JOINED_TYPES> {
         let mut types = InlineVec::new();
-        for of in &self.types {
+        for of in self.types.iter().filter(|of| of.joined) {
             let _ = types.push(of.join.object_type);
         }
         types

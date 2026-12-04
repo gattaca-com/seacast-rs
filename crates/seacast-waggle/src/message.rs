@@ -15,14 +15,6 @@ pub const KIND_WANT: u8 = 0x05;
 /// The payload's chunk (`seacast-lite.md` §2 `Chunk`), compressed.
 pub const KIND_CHUNK: u8 = 0x06;
 
-/// A node's mode, `type || flags`: it takes no chunk of the type it has not
-/// asked for (`pull_only`), or takes them again. Not in the specification,
-/// whose kinds end at `0x08`: a reader without it skips the kind (§1.1).
-#[cfg(feature = "pull-only")]
-pub const KIND_MODE: u8 = 0x80;
-#[cfg(feature = "pull-only")]
-pub(crate) const MODE_PULL_ONLY: u8 = 1 << 0;
-
 /// `GroupId`: type, key, index (LE).
 pub const GROUP_BYTES: usize = 1 + 32 + 2;
 const JOIN_BYTES: usize = 17;

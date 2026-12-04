@@ -26,14 +26,10 @@ pub mod frame;
 pub mod message;
 pub mod wire;
 
-#[cfg(feature = "pull-only")]
-pub use frame::write_mode;
 pub use frame::{
     FrameOut, Inbound, MAX_CONTROL_FRAME, Message, NO_GROUP, WireTypes, chunk_body_len,
     chunk_frame_len, chunk_id, decode, write_chunk, write_entry,
 };
-#[cfg(feature = "pull-only")]
-pub use message::KIND_MODE;
 pub use message::{
     ControlMessage, GROUP_BYTES, KIND_CHUNK, KIND_GRAFT, KIND_HAVE, KIND_JOIN, KIND_PRUNE,
     KIND_WANT, MAX_CONTROL, Violation,

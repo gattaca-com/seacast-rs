@@ -7,7 +7,7 @@ use crate::{
     traits::{ChunkBuffer, ObjectCatalog, RngSource, RuntimeEnv},
     types::{
         AnnounceWidth, Colour, Duty, FamilyId, GroupId, GroupState, PeerId, Shape, SourceOffers,
-        Timestamp, TypeId,
+        Timestamp, TypeId, TypeParams,
     },
 };
 
@@ -39,7 +39,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.groups.rec(group).claimed_all = true;
         }
         if self.groups.has_bits(&group, GroupBits::Origin) &&
-            self.config.merge_holdings &&
+            catalog.params(group.type_id).merge_holdings &&
             self.sends.merge_waiting(peer, &h)
         {
             return;
@@ -126,8 +126,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     !node.pairs.peer_has(&(q, g)).map(|e| e.complete).unwrap_or(false)
             };
             let holding = self.peers_of(pushees).filter(|&q| held(self, q)).count();
-            let budget = if self.eager(t, catalog) {
-                self.config.r_node().saturating_sub(holding)
+            let budget = if self.pushes(&g, env.now(), catalog) {
+                self.config.r_node(catalog.params(g.type_id)).saturating_sub(holding)
             } else {
                 0
             };
@@ -149,7 +149,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     let _ = offered.push(q);
                 }
             }
-            let cap = self.config.offer_peers;
+            let cap = catalog.params(g.type_id).offer_peers;
             if offered.len() > cap {
                 rng.shuffle(offered.as_mut_slice());
             }
@@ -189,21 +189,18 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if budget == 0 {
             return targets;
         }
-        // A peer that takes only what it asks for is offered instead, as is
-        // one that has its link's share of the group.
-        for q in self
-            .peers_of(set)
-            .filter(|&q| cand(self, q) && !self.peer_pull_only(q) && !self.push_full(q, group))
-        {
+        let prm = catalog.params(group.type_id);
+        // A peer that has its link's share of the group is offered instead.
+        for q in self.peers_of(set).filter(|&q| cand(self, q) && !self.push_full(q, group, prm)) {
             let _ = targets.push(q);
         }
         // The peers on links not slow are pushed to before any other, up to
         // `r_fast` of them: an offer saves nothing on a link that keeps up.
-        let adaptive = self.config.link_adaptive;
+        let adaptive = prm.link_adaptive;
         let budget = match adaptive {
             true => {
-                let fast = targets.iter().filter(|&&q| !self.link_slow(q)).count();
-                budget.max(fast.min(self.config.r_fast))
+                let fast = targets.iter().filter(|&&q| !self.link_slow(q, prm)).count();
+                budget.max(fast.min(prm.r_fast))
             }
             false => budget,
         };
@@ -220,12 +217,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             let (unproven, known) = if card16 {
                 let has_bits = &self.pairs.has_bits(&(p, *group));
                 let pushed_bits = &self.pairs.pushed_bits(&(p, *group));
-                (self.guard_fails(p, group, now), (has_bits | pushed_bits).popcount())
+                (self.guard_fails(p, group, now, prm), (has_bits | pushed_bits).popcount())
             } else {
                 (false, 0)
             };
             let tie = (catalog.tiebreak(&chunk.cached_id, p), catalog.node_id(p));
-            let slow = self.link_slow(p);
+            let slow = self.link_slow(p, prm);
             let _ = order.push(PushCand { slow, unproven, known, tie, peer: p });
         }
         order.as_mut_slice().sort_unstable_by(|a, b| {
@@ -265,13 +262,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// `N`, `slow_push_pct` on a slow link and `fast_push_pct` on another: it
     /// is pushed no more of it. Only under `link_adaptive`, and for a coded
     /// group whose shape is known.
-    fn push_full(&self, peer: PeerId, group: &GroupId) -> bool {
-        if !self.config.link_adaptive {
+    fn push_full(&self, peer: PeerId, group: &GroupId, prm: &TypeParams) -> bool {
+        if !prm.link_adaptive {
             return false;
         }
-        let pct = match self.link_slow(peer) {
-            true => self.config.slow_push_pct,
-            false => self.config.fast_push_pct,
+        let pct = match self.link_slow(peer, prm) {
+            true => prm.slow_push_pct,
+            false => prm.fast_push_pct,
         };
         if pct >= 100 {
             return false;
@@ -298,11 +295,34 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         catalog.params(t).eager
     }
 
+    /// Whether a chunk of `group` is pushed as it is forwarded or rebuilt:
+    /// its type's `eager`, within `push_phase` of the group's first chunk.
+    #[inline]
+    pub(crate) fn pushes<C>(&self, group: &GroupId, now: Timestamp, catalog: &C) -> bool
+    where
+        C: ObjectCatalog<B>,
+    {
+        let t = group.type_id;
+        let phase = catalog.params(t).push_phase;
+        // The group's record is read only for a type with a phase.
+        let within = || {
+            let first = self.groups.get(group).and_then(|rec| rec.first_chunk);
+            first.is_none_or(|at| now - at < phase)
+        };
+        self.eager(t, catalog) && (phase == f64::INFINITY || within())
+    }
+
     /// Proof guard (`seacast-lite.md` §5.3 `guard_fails(p, g)` `[c16]`):
     /// Demotes a peer that has been pushed at least `R_NODE` chunks of `group`,
     /// the first more than `GUARD_GRACE` ago, without sending any `Have`
     /// holding for `group`.
-    pub fn guard_fails(&self, peer: PeerId, group: &GroupId, now: Timestamp) -> bool {
+    pub fn guard_fails(
+        &self,
+        peer: PeerId,
+        group: &GroupId,
+        now: Timestamp,
+        prm: &TypeParams,
+    ) -> bool {
         let Some(e) = self.pairs.pushed(&(peer, *group)) else {
             return false;
         };
@@ -310,8 +330,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return false;
         };
         let has_any_have = self.pairs.peer_has(&(peer, *group)).is_some();
-        (e.popcount() as usize) >= self.config.r_node() &&
-            (now - first_push) > self.config.guard_grace &&
+        (e.popcount() as usize) >= self.config.r_node(prm) &&
+            (now - first_push) > prm.guard_grace &&
             !has_any_have
     }
 
@@ -329,14 +349,20 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     ) where
         C: ObjectCatalog<B>,
     {
-        self.mark_pushed(peer, group, index, now);
+        self.mark_pushed(peer, group, index, now, catalog.params(group.type_id).push_ttl);
         for (g2, i2) in catalog.cross(&group, index) {
-            self.mark_pushed(peer, g2, i2, now);
+            self.mark_pushed(peer, g2, i2, now, catalog.params(g2.type_id).push_ttl);
         }
     }
 
-    fn mark_pushed(&mut self, peer: PeerId, group: GroupId, index: u32, now: Timestamp) {
-        let push_ttl = self.config.push_ttl;
+    fn mark_pushed(
+        &mut self,
+        peer: PeerId,
+        group: GroupId,
+        index: u32,
+        now: Timestamp,
+        push_ttl: u32,
+    ) {
         let mut e = self.pairs.pushed(&(peer, group)).unwrap_or_default();
         if e.is_empty() {
             e.first_push = Some(now);
@@ -515,7 +541,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         self.groups.put_bits(group, GroupBits::Origin, Bitmap::new());
 
-        let r = self.config.r;
+        let r = catalog.params(group.type_id).r;
         // A chunk's targets are at most its budget. A chunk the plan has no room for is
         // pushed to nobody, and so stays in what the relation peers are offered
         // below.
@@ -574,7 +600,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         // The pool's peers not chosen for a chunk are offered it at its
         // acknowledgement (`origin_acked`), or now (`SOURCE_OFFERS = PUBLISH`).
-        if self.config.source_offers == SourceOffers::Publish {
+        if catalog.params(group.type_id).source_offers == SourceOffers::Publish {
             self.offer_from_source(group, n, env, catalog, rng);
         }
     }
@@ -616,7 +642,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 let _ = offered.push(p);
             }
         }
-        let cap = self.config.offer_peers;
+        let cap = catalog.params(t).offer_peers;
         if offered.len() > cap {
             rng.shuffle(offered.as_mut_slice());
         }
@@ -678,7 +704,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         C: ObjectCatalog<B>,
     {
         // At `PUBLISH` the offers left at publish and the holding grew at the write.
-        if self.config.source_offers == SourceOffers::Publish {
+        if catalog.params(group.type_id).source_offers == SourceOffers::Publish {
             return;
         }
         let Some(mut orig) = self.groups.bits(&group, GroupBits::Origin) else {
@@ -715,7 +741,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let t = g.type_id;
         let stripe =
             self.config.card13_enabled && self.config.uplink_bps >= self.config.stripe_uplink_bps;
-        if stripe || self.config.link_adaptive {
+        if stripe || catalog.params(t).link_adaptive {
             return self.links(t);
         }
         let fam = catalog.family(&g);
@@ -726,7 +752,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// Returns `true` if `peer` is projected to reach `K` for `group` without
     /// further unsolicited pushes (`seacast.md` §4.9 `projected(p, g)`,
     /// `[c12]`).
-    pub fn projected<C>(&self, peer: PeerId, group: &GroupId, _catalog: &C) -> bool
+    pub fn projected<C>(&self, peer: PeerId, group: &GroupId, catalog: &C) -> bool
     where
         C: ObjectCatalog<B>,
     {
@@ -741,6 +767,6 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let has = &self.pairs.has_bits(&(peer, *group));
         let sent = self.pairs.sent_to(&(peer, *group)).unwrap_or_default();
         let unconfirmed = sent.and_not(has).popcount();
-        has.popcount() + self.config.fan_in * unconfirmed >= k
+        has.popcount() + catalog.params(group.type_id).fan_in * unconfirmed >= k
     }
 }

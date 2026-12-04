@@ -464,7 +464,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 }
             }
             if let Some(urgent_entry) = self.take_head(peer, true) {
-                if let Some(out) = self.with_offers(peer, urgent_entry) {
+                if let Some(out) = self.with_offers(peer, urgent_entry, catalog) {
                     return DispatchOutcome::Send(out);
                 }
                 continue;
@@ -473,7 +473,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.sends.queue.get(peer).map(|q| q.normal.is_empty()).unwrap_or(true);
             if normal_empty {
                 if self.sends.has_owed_offers(peer) {
-                    if let Some(out) = self.with_offers(peer, QueueEntry::empty()) {
+                    if let Some(out) = self.with_offers(peer, QueueEntry::empty(), catalog) {
                         return DispatchOutcome::Send(out);
                     }
                 }
@@ -516,12 +516,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     if out_entry.first_of_group {
                         self.pairs.set_first_written((peer, ch.group));
                     }
-                    if self.config.source_offers == SourceOffers::Publish {
-                        let (g, i) = (ch.group, ch.index);
+                    let (g, i) = (ch.group, ch.index);
+                    if catalog.params(g.type_id).source_offers == SourceOffers::Publish {
                         self.origin_written(g, i, env, catalog);
                     }
                 }
-                if let Some(final_entry) = self.with_offers(peer, out_entry) {
+                if let Some(final_entry) = self.with_offers(peer, out_entry, catalog) {
                     return DispatchOutcome::Send(final_entry);
                 }
             }
@@ -530,9 +530,17 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
     /// `entry` with the offers owed to `peer`, as it is written: cut to what a
     /// slow link is offered, and recorded. `None`: nothing is left to write.
-    fn with_offers(&mut self, peer: PeerId, entry: QueueEntry<B>) -> Option<QueueEntry<B>> {
+    fn with_offers<C>(
+        &mut self,
+        peer: PeerId,
+        entry: QueueEntry<B>,
+        catalog: &C,
+    ) -> Option<QueueEntry<B>>
+    where
+        C: ObjectCatalog<B>,
+    {
         let mut entry = self.with_owed(peer, entry)?;
-        self.trim_offers(peer, &mut entry);
+        self.trim_offers(peer, &mut entry, catalog);
         if entry.is_empty() {
             return None;
         }
@@ -544,11 +552,18 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// lacks to decode, counting what it holds and what it has been pushed,
     /// sent and offered: it then asks this node for no more. The lowest
     /// indices are kept.
-    fn trim_offers(&mut self, peer: PeerId, entry: &mut QueueEntry<B>) {
-        if !self.link_slow(peer) {
+    fn trim_offers<C>(&mut self, peer: PeerId, entry: &mut QueueEntry<B>, catalog: &C)
+    where
+        C: ObjectCatalog<B>,
+    {
+        if !self.slots.get(peer).is_some_and(|slot| slot.slow) {
             return;
         }
         for h in entry.haves.as_mut_slice().iter_mut().filter(|h| h.offer) {
+            let prm = catalog.params(h.group.type_id);
+            if !prm.link_adaptive {
+                continue;
+            }
             let Some(shape) = self.groups.get(&h.group).and_then(|rec| rec.hdr) else {
                 continue;
             };
@@ -560,7 +575,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.pairs.pushed_bits(&key) |
                 self.pairs.sent_to(&key).unwrap_or_default() |
                 self.pairs.offered_to(&key).unwrap_or_default();
-            let cap = crate::types::share(shape.n, self.config.slow_offer_pct);
+            let cap = crate::types::share(shape.n, prm.slow_offer_pct);
             let room = cap.saturating_sub(known.popcount()) as usize;
             let mut kept = Bitmap::new();
             for index in h.bits.and_not(&known).iter().take(room) {

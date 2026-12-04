@@ -81,13 +81,6 @@ pub enum Message<'a> {
         attachment: &'a [u8],
         body: &'a [u8],
     },
-    /// Its sender's mode for `object_type`'s chunks: `pull_only`, it is
-    /// pushed none and offered each instead.
-    #[cfg(feature = "pull-only")]
-    Mode {
-        object_type: TypeId,
-        pull_only: bool,
-    },
     /// An unknown kind, or a type the host does not run: skipped without
     /// penalty (§1.1).
     Skipped,
@@ -107,21 +100,6 @@ pub fn decode<'a>(pieces: ObjectPieces<'a>, types: &WireTypes) -> Result<Message
         };
         group.type_id = t;
         return Ok(Message::Chunk { group, attachment: rest, body: pieces.pieces });
-    }
-    #[cfg(feature = "pull-only")]
-    if kind == crate::message::KIND_MODE {
-        // A later version is read for the flags it shares.
-        let &[wire, flags, ..] = rest else {
-            return Err(Violation);
-        };
-        if !pieces.pieces.is_empty() || pieces.object_id != NO_GROUP {
-            return Err(Violation);
-        }
-        let pull_only = flags & crate::message::MODE_PULL_ONLY != 0;
-        return Ok(match types.from_wire(wire) {
-            Some(object_type) => Message::Mode { object_type, pull_only },
-            None => Message::Skipped,
-        });
     }
     // An unknown kind is skipped whatever it carries (§1.1), a cell chunk among
     // them.
@@ -198,20 +176,6 @@ fn encode_control(
         }
     };
     write_object_pieces(object_id, &[&msg[..len]], &[], out)
-}
-
-/// Writes the framed `ObjectPieces` of a node's mode for `object_type` and
-/// returns its length: sent on the type's stream after its JOIN.
-#[cfg(feature = "pull-only")]
-pub fn write_mode(
-    object_type: TypeId,
-    types: &WireTypes,
-    pull_only: bool,
-    out: &mut [u8; MAX_CONTROL_FRAME],
-) -> usize {
-    let flags = u8::from(pull_only) * crate::message::MODE_PULL_ONLY;
-    let msg = [crate::message::KIND_MODE, types.to_wire(object_type), flags];
-    write_object_pieces(&NO_GROUP, &[&msg], &[], out)
 }
 
 /// The bytes of a chunk's framed `ObjectPieces`, its length prefix included.
@@ -453,43 +417,6 @@ mod tests {
         write_group(&have.group, 0, &mut id);
         encode_object_pieces(&id, &msg[..len], &[1], &mut out);
         assert_eq!(read(&out, &types()), Err(Violation));
-    }
-
-    /// A mode round-trips with its type as the wire numbers it; pieces on
-    /// one, or a group, are violations.
-    #[cfg(feature = "pull-only")]
-    #[test]
-    fn a_mode_round_trips() {
-        let mut out = [0u8; MAX_CONTROL_FRAME];
-        for pull_only in [true, false] {
-            let len = write_mode(AGGREGATES, &types(), pull_only, &mut out);
-            let (msg, _) = split_frame(&out[..len], 1 << 20).unwrap().unwrap();
-            let pieces = decode_object_pieces(msg).unwrap();
-            assert_eq!(pieces.object_id, &NO_GROUP[..]);
-            assert_eq!(pieces.metadata, &[0x80, 3, pull_only as u8][..]);
-            assert_eq!(
-                decode(pieces, &types()),
-                Ok(Message::Mode { object_type: AGGREGATES, pull_only })
-            );
-        }
-        let mut frame = Vec::new();
-        encode_object_pieces(&NO_GROUP, &[0x80, 0, 1], &[9], &mut frame);
-        assert_eq!(read(&frame, &types()), Err(Violation));
-        frame.clear();
-        encode_object_pieces(&[0; GROUP_BYTES], &[0x80, 0, 1], &[], &mut frame);
-        assert_eq!(read(&frame, &types()), Err(Violation));
-        frame.clear();
-        encode_object_pieces(&NO_GROUP, &[0x80, 1, 1], &[], &mut frame);
-        assert_eq!(read(&frame, &types()), Ok(Message::Skipped));
-    }
-
-    /// Without the mode, its kind is an unknown one: skipped.
-    #[cfg(not(feature = "pull-only"))]
-    #[test]
-    fn a_mode_is_skipped_without_the_feature() {
-        let mut frame = Vec::new();
-        encode_object_pieces(&NO_GROUP, &[0x80, 0, 1], &[], &mut frame);
-        assert_eq!(read(&frame, &types()), Ok(Message::Skipped));
     }
 
     /// 59 bytes: the group with its wire type, the index, 20 bytes of the

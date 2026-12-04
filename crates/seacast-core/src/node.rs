@@ -12,14 +12,21 @@ use crate::{
     },
     traits::{ChunkBuffer, DeferredStore, ObjectCatalog, RngSource, RuntimeEnv, TimerEvent},
     types::{
-        Ask, ChunkId, Colour, FamilyId, GenerationPeerId, GroupId, GroupState, NodeConfig, NodeId,
-        PeerId, Timestamp, TypeId,
+        Ask, ChunkId, Colour, FamilyId, GenerationPeerId, GroupId, GroupState, HEARTBEAT, NO_PEER,
+        NodeConfig, NodeId, PeerId, Timestamp, TypeId, TypeParams,
     },
 };
 
-/// A paced gossip send: the peer, the groups and indices, and when it is due.
+/// A heartbeat period in nanoseconds: the periods of the types are added
+/// and compared exactly.
+pub(crate) fn period_ns(seconds: f64) -> u64 {
+    (seconds * 1e9).round().max(1.0) as u64
+}
+
+/// A paced gossip send: the peer, the groups and indices, when it was queued
+/// and the heartbeat period it is paced in.
 pub type PacedGossip =
-    (GenerationPeerId, InlineVec<(GroupId, Bitmap), MAX_GOSSIP_GROUPS>, Timestamp);
+    (GenerationPeerId, InlineVec<(GroupId, Bitmap), MAX_GOSSIP_GROUPS>, Timestamp, f64);
 
 /// Standalone `sans-io` state machine for a SEACAST node (`seacast.md` +
 /// `seacast-lite.md` v0.8).
@@ -88,7 +95,9 @@ pub struct SeacastNode<B> {
     // Pull discipline, offer ledger, promises, and parking (`seacast-lite.md` §6.1, §8.1)
     pub offers: PreallocMap<Ask, InlineVec<PeerId, MAX_INLINE_OFFERS>>,
     pub tried: AskPeers<Timestamp>,
-    pub asked_at: PreallocMap<Ask, Timestamp>,
+    /// When each ask was last made and, for a type with an `ask_limit`, of
+    /// which peer; `NO_PEER` otherwise.
+    pub asked_at: PreallocMap<Ask, (Timestamp, PeerId)>,
     pub promises: AskPeers<u64>,
     pub asked_parked: PeerSets<(GroupId, u32)>,
     pub last_resort_armed: PreallocSet<(GroupId, u32)>,
@@ -164,6 +173,11 @@ pub struct SeacastNode<B> {
     pub gossip_history: GossipHistory,
     pub pace_queue: PreallocDeque<PacedGossip>,
     pub pace_timer_active: bool,
+    /// Nanoseconds from the last beat of the heartbeat timer to each joined
+    /// type's next heartbeat.
+    pub(crate) beat_left: PreallocMap<TypeId, u64>,
+    /// Nanoseconds from the last beat to the next (`heartbeat_delay`).
+    pub(crate) beat_step: u64,
 
     /// Scratch for a set of peers that is ordered or sampled: room for every
     /// peer. Taken out of the node while in use.
@@ -257,6 +271,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             gossip_history: GossipHistory::with_capacity(6, 3, cap.max_groups),
             pace_queue: PreallocDeque::with_capacity(cap.max_peers * 4),
             pace_timer_active: false,
+            beat_left: PreallocMap::with_capacity(cap.max_types),
+            beat_step: period_ns(HEARTBEAT),
             peer_scratch: PreallocVec::with_capacity(cap.max_peers),
             shuffle_scratch: PreallocVec::with_capacity(cap.max_peers),
             mark: 0,
@@ -357,6 +373,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
         // Close promises and tried records for this peer
         self.tried.remove_peer(peer);
+        // Its asks count against no pair of the next connection with its id.
+        self.asked_at.retain(|_, asked| {
+            if asked.1 == peer {
+                asked.1 = NO_PEER;
+            }
+            true
+        });
         self.promises.remove_peer(peer);
         self.asked_parked.remove_peer(peer);
 
@@ -443,8 +466,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// [`on_frame`](Self::on_frame) for a binding whose frame holds more than
     /// an `Rpc` does, as a gossipsub RPC: the host hands the frame over in
     /// parts, its holdings in the last ones. `offered`: an earlier part of
-    /// the frame bore an offer, so the frame is counted already (§4.3).
-    /// Returns `offered` for the next part.
+    /// the frame bore an offer, so the frame is counted already for that
+    /// offer's type (§4.3). Returns `offered` for the next part.
     #[allow(clippy::too_many_arguments)]
     pub fn on_frame_part<E, C, R, D>(
         &mut self,
@@ -478,13 +501,18 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let mut asks: InlineVec<Want, MAX_ENTRY_CONTROL> = InlineVec::new();
         for h in &rpc.haves {
             if h.offer && self.is_linked(peer, h.group.type_id) {
-                // An offer-bearing frame, for §4.3's limits.
-                if !offered {
-                    offered = true;
-                    if let Some(slot) = self.slots.get_mut(peer) {
-                        slot.ihave_frames += 1;
+                // An offer-bearing frame, for §4.3's limits: counted for the
+                // offer's type, once for each run of its offers.
+                let t = h.group.type_id;
+                if let Some(slot) = self.slots.get_mut(peer) {
+                    if !offered || slot.frame_type != Some(t) {
+                        slot.frame_type = Some(t);
+                        if let Some(beat) = slot.beat_mut(t) {
+                            beat.ihave_frames += 1;
+                        }
                     }
                 }
+                offered = true;
                 for a in self.on_offer(peer, h, env, catalog, rng) {
                     match asks.iter_mut().find(|w| w.group == a.group) {
                         Some(w) => w.bits.set(a.index),
@@ -523,20 +551,22 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// is then not answered (§4.5 `unwanted`). For a binding that carries
     /// such ids, as gossipsub's IDONTWANT. Taken only for a group this node
     /// has a record of, and goes with it; at most
-    /// `NodeConfig::max_unwanted_ids` per peer and heartbeat. Returns whether
-    /// it was kept.
+    /// `NodeConfig::max_unwanted_ids` per peer in a heartbeat of the group's
+    /// type. Returns whether it was kept.
     pub fn note_unwanted(&mut self, peer: PeerId, id: ChunkId) -> bool {
         let limit = self.config.max_unwanted_ids;
-        if self.groups.get(&GroupId::of_chunk_id(&id)).is_none() {
+        let group = GroupId::of_chunk_id(&id);
+        if self.groups.get(&group).is_none() {
             return false;
         }
-        let Some(slot) = self.slots.get_mut(peer) else {
+        let Some(beat) = self.slots.get_mut(peer).and_then(|slot| slot.beat_mut(group.type_id))
+        else {
             return false;
         };
-        if slot.unwanted_ids >= limit {
+        if beat.unwanted_ids >= limit {
             return false;
         }
-        slot.unwanted_ids += 1;
+        beat.unwanted_ids += 1;
         self.unwanted.insert((peer, id))
     }
 
@@ -588,7 +618,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.retry_offer(ask, env, catalog);
             }
             TimerEvent::PromiseDue { ask, peer, at_bits } => {
-                self.promise_due(ask, peer, at_bits, env);
+                self.promise_due(ask, peer, at_bits, env, catalog);
             }
             TimerEvent::AskParked(ask) => {
                 self.ask_parked(ask, env, catalog);
@@ -746,10 +776,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     }
 
     #[inline]
-    pub fn over_ihave_limits(&self, peer: PeerId) -> bool {
+    pub fn over_ihave_limits(&self, peer: PeerId, t: TypeId, prm: &TypeParams) -> bool {
         self.slots.get(peer).is_some_and(|s| {
-            s.ihave_frames > self.config.max_ihave_messages ||
-                s.ihave_asked >= self.config.max_ihave_length
+            let beat = s.beat(t);
+            beat.ihave_frames > prm.max_ihave_messages || beat.ihave_asked >= prm.max_ihave_length
         })
     }
 
@@ -773,12 +803,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// a header, else as one of the `MAX_PENDING_GROUPS` it has named
     /// lately (`admitted_group(p, g)`). Naming a group again keeps its
     /// place.
-    pub fn admit_group(&mut self, peer: PeerId, group: &GroupId) -> bool {
+    pub fn admit_group(&mut self, peer: PeerId, group: &GroupId, prm: &TypeParams) -> bool {
         if self.groups.get(group).is_some_and(|r| r.hdr.is_some()) {
             return true;
         }
         // As long as the group's own state would live without a chunk of it.
-        let heartbeats = (self.config.group_ttl / self.config.heartbeat).ceil().max(1.0) as u32;
+        let heartbeats = (prm.group_ttl / prm.heartbeat).ceil().max(1.0) as u32;
         if let Some(left) = self.named.get_mut(&(peer, *group)) {
             *left = heartbeats;
             return true;
@@ -798,7 +828,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     /// group, else as one of the `MAX_PENDING_GROUPS` unknown groups it has
     /// named in WANTs, counted apart from `named`. A place lasts `GROUP_TTL`
     /// from the group's first naming (`seacast.md` §4.5 `admitted_group`).
-    pub fn admit_want_group(&mut self, peer: PeerId, group: &GroupId, now: Timestamp) -> bool {
+    pub fn admit_want_group(
+        &mut self,
+        peer: PeerId,
+        group: &GroupId,
+        now: Timestamp,
+        prm: &TypeParams,
+    ) -> bool {
         if self.groups.get(group).is_some_and(|r| r.hdr.is_some()) ||
             self.wanted_groups.contains_key(&(peer, *group))
         {
@@ -810,7 +846,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if slot.wanted_count >= self.config.max_pending_groups || self.wanted_groups.is_full() {
             return false;
         }
-        self.wanted_groups.insert((peer, *group), (now + self.config.group_ttl).to_bits());
+        self.wanted_groups.insert((peer, *group), (now + prm.group_ttl).to_bits());
         slot.wanted_count += 1;
         true
     }

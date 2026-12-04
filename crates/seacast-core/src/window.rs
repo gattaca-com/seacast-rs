@@ -58,6 +58,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             {
                 entry.chunk = None;
                 self.unpush(peer, g, idx, env, catalog);
+            } else if catalog.params(g.type_id).send_once &&
+                self.pairs.sent_to(&(peer, g)).is_some_and(|sent| sent.has(idx))
+            {
+                entry.chunk = None;
             } else {
                 let mut sent = self.pairs.sent_to(&(peer, g)).unwrap_or_default();
                 sent.set(idx);

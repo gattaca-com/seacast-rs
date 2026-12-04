@@ -1,0 +1,10 @@
+[package]
+name = "seacast-woof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The WOOF binding of SEACAST: HAVE and WANT as the ProofChunkMetadata of EIP-8529 on a Waggle topic, whose stream is the JOIN and the GRAFT"
+
+[dependencies]
+seacast-core = { path = "../seacast-core" }
+seacast-waggle = { path = "../seacast-waggle" }

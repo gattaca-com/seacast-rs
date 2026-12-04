@@ -166,7 +166,10 @@ pub enum TimerEvent {
     Resample { group: GroupId, index: u32, peer: Option<GenerationPeerId>, first: bool },
     /// Paced gossip tick (`on_pace_tick()`, every `HEARTBEAT / 16`).
     PaceTick,
-    /// Heartbeat tick (`on_heartbeat()`, every `HEARTBEAT`).
+    /// A beat of the heartbeat timer (`on_heartbeat()`): the heartbeat of the
+    /// types next due. The host arms the next
+    /// [`SeacastNode::heartbeat_delay`](crate::SeacastNode::heartbeat_delay)
+    /// after it.
     Heartbeat,
 }
 

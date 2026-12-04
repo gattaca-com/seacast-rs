@@ -33,10 +33,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             env.penalise(peer, PenaltyReason::InvalidHaveBitmap);
             return;
         }
-        if !self.admit_group(peer, &h.group) {
+        let prm = catalog.params(h.group.type_id);
+        if !self.admit_group(peer, &h.group, prm) {
             return;
         }
-        let have_ttl = self.config.have_ttl;
+        let have_ttl = prm.have_ttl;
         let mut e = self.pairs.peer_has(&(peer, h.group)).unwrap_or_default();
         let newly = h.bits.and_not(&e.bits);
         e.bits |= &h.bits;
@@ -596,7 +597,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             let k = h2.k;
             let prm2 = catalog.params(t2);
             let repair_budget = prm2.repair_budget;
-            let eager = self.eager(t2, catalog);
+            let eager = self.pushes(&g2, env.now(), catalog);
 
             if repair_budget && eager {
                 self.push_rebuilt_as_source(group, g2, t2, &items, env, catalog, rng);
@@ -631,7 +632,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 rng.shuffle(lacks.as_mut_slice());
 
                 for &(i2, src_i) in lacks.iter().take(short) {
-                    if !eager || self.peer_pull_only(q) {
+                    if !eager {
                         self.announce(q, g2, Bitmap::singleton(i2), env, catalog);
                         continue;
                     }
@@ -668,7 +669,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         C: ObjectCatalog<B>,
         R: RngSource,
     {
-        let r_node = self.config.r_node();
+        let r_node = self.config.r_node(catalog.params(t2));
         let mut base = std::mem::replace(&mut self.peer_scratch, PreallocVec::with_capacity(0));
         let mut shuffled =
             std::mem::replace(&mut self.shuffle_scratch, PreallocVec::with_capacity(0));
@@ -697,7 +698,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 {
                     continue;
                 }
-                if pushed >= r_node || self.peer_pull_only(q) {
+                if pushed >= r_node {
                     self.announce(q, g2, Bitmap::singleton(i2), env, catalog);
                     continue;
                 }
@@ -848,7 +849,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             env.unreachable(group, missing);
             return;
         }
-        self.sampled_from.insert((scope, q), now + self.config.group_ttl);
+        let group_ttl = catalog.params(group.type_id).group_ttl;
+        self.sampled_from.insert((scope, q), now + group_ttl);
         if !first {
             *self.samples_in_flight.entry_or_default(scope) += 1;
         }
@@ -896,7 +898,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             if let Some(q) = peer.and_then(|p| self.slots.resolve(p)) {
                 // It held or should have held it; a first hop may have had no route.
                 let now = env.now();
-                self.pairs.set_park((q, group), now + self.config.park_ttl);
+                let park_ttl = catalog.params(group.type_id).park_ttl;
+                self.pairs.set_park((q, group), now + park_ttl);
             }
             self.ask_sample(group, index, false, env, catalog, rng);
         }

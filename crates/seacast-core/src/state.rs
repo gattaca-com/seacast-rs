@@ -175,6 +175,17 @@ impl PeerQueue {
     }
 }
 
+/// What a peer did for one type since the type's last heartbeat: RPCs with
+/// an offer taken, asks made of them, chunk ids taken as not wanted, chunks
+/// served.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Beat {
+    pub ihave_frames: usize,
+    pub ihave_asked: usize,
+    pub(crate) unwanted_ids: usize,
+    pub(crate) served_now: usize,
+}
+
 /// Everything kept of one connection by the peer alone, or by peer and type
 /// (`seacast.md` §3). Reset when the connection closes.
 #[derive(Debug, Clone)]
@@ -185,11 +196,12 @@ pub struct Peer {
     pub join_sent: PreallocMap<TypeId, Join>,
     /// Chunks the peer is listed for across `offers`.
     pub listed_count: usize,
-    // This heartbeat: offers taken, asks made of them, chunks served.
-    pub ihave_frames: usize,
-    pub ihave_asked: usize,
-    pub(crate) unwanted_ids: usize,
-    pub(crate) served_now: usize,
+    /// The peer's counts by type, each from the type's last heartbeat. With
+    /// room for every type the node links.
+    pub(crate) beats: PreallocMap<TypeId, Beat>,
+    /// The type of the last offer counted in the frame being taken: a frame
+    /// counts once for each run of offers of a type (§4.3).
+    pub(crate) frame_type: Option<TypeId>,
     /// Groups the peer has ties on, groups it has named in HAVEs/offers, and
     /// unknown groups it has named in WANTs (`admitted_group`).
     pub(crate) tie_count: usize,
@@ -200,9 +212,6 @@ pub struct Peer {
     pub(crate) mark: u64,
     /// The host's word on the link: behind on what it is sent.
     pub(crate) slow: bool,
-    /// The peer said it takes no chunk it has not asked for.
-    #[cfg(feature = "pull-only")]
-    pub(crate) pull_only: bool,
 }
 
 impl Peer {
@@ -212,18 +221,28 @@ impl Peer {
             join_recv: PreallocMap::with_capacity(max_types),
             join_sent: PreallocMap::with_capacity(max_types),
             listed_count: 0,
-            ihave_frames: 0,
-            ihave_asked: 0,
-            unwanted_ids: 0,
-            served_now: 0,
+            beats: PreallocMap::with_capacity(max_types),
+            frame_type: None,
             tie_count: 0,
             named_count: 0,
             wanted_count: 0,
             mark: 0,
             slow: false,
-            #[cfg(feature = "pull-only")]
-            pull_only: false,
         }
+    }
+
+    /// The counts for type `t` in its current heartbeat.
+    #[inline]
+    pub fn beat(&self, t: TypeId) -> Beat {
+        self.beats.get(&t).copied().unwrap_or_default()
+    }
+
+    /// The same, to count in. `None`: the table is full, and nothing is
+    /// counted.
+    #[inline]
+    pub(crate) fn beat_mut(&mut self, t: TypeId) -> Option<&mut Beat> {
+        let room = self.beats.contains_key(&t) || !self.beats.is_full();
+        room.then(|| self.beats.entry_or_default(t))
     }
 
     pub fn reset(&mut self) {
@@ -231,19 +250,13 @@ impl Peer {
         self.join_recv.clear();
         self.join_sent.clear();
         self.listed_count = 0;
-        self.ihave_frames = 0;
-        self.ihave_asked = 0;
-        self.unwanted_ids = 0;
-        self.served_now = 0;
+        self.beats.clear();
+        self.frame_type = None;
         self.tie_count = 0;
         self.named_count = 0;
         self.wanted_count = 0;
         self.mark = 0;
         self.slow = false;
-        #[cfg(feature = "pull-only")]
-        {
-            self.pull_only = false;
-        }
     }
 }
 
@@ -449,6 +462,8 @@ pub struct Group {
     /// may then be asked for.
     pub claimed_all: bool,
     pub known_at: Option<Timestamp>,
+    /// When the first chunk of the group was stored (`TypeParams::push_phase`).
+    pub first_chunk: Option<Timestamp>,
     pub last_activity: Option<Timestamp>,
     // Claims, deferral, probe and repair sampling (`seacast.md` §3, §4.6)
     pub reconsider_at: Option<u64>,
@@ -766,19 +781,45 @@ impl GossipHistory {
         let _ = front.push((chunk.group, Bitmap::singleton(chunk.index)));
     }
 
-    /// Shifts the sliding window at each heartbeat without heap allocation.
-    pub fn shift(&mut self) {
-        self.head = (self.head + self.length - 1) % self.length;
-        self.windows[self.head].clear();
+    /// Shifts the sliding window at a heartbeat of every type but `waiting`,
+    /// without heap allocation.
+    pub fn shift(&mut self, waiting: &[TypeId]) {
+        if waiting.is_empty() {
+            self.head = (self.head + self.length - 1) % self.length;
+            self.windows[self.head].clear();
+            return;
+        }
+        // The windows stay, for the types that wait: the entries of the others move
+        // one window on, from the oldest, which they leave.
+        let due = |g: &GroupId| !waiting.contains(&g.type_id);
+        let oldest = (self.head + self.length - 1) % self.length;
+        self.windows[oldest].retain(|(g, _)| !due(g));
+        for age in (0..self.length - 1).rev() {
+            let (src, dst) = ((self.head + age) % self.length, (self.head + age + 1) % self.length);
+            for at in 0..self.windows[src].len() {
+                let entry = self.windows[src][at];
+                if due(&entry.0) {
+                    let _ = self.windows[dst].push(entry);
+                }
+            }
+            self.windows[src].retain(|(g, _)| !due(g));
+        }
     }
 
     /// Returns chunk `(group, bits)` pairs from the newest `gossip_windows`
-    /// heartbeats on the stack (`group_bits(gossip_history.gossip_ids())`).
-    pub fn gossip_group_bits(&self) -> InlineVec<(GroupId, Bitmap), MAX_GOSSIP_GROUPS> {
+    /// heartbeats on the stack (`group_bits(gossip_history.gossip_ids())`),
+    /// of every type but `waiting`.
+    pub fn gossip_group_bits(
+        &self,
+        waiting: &[TypeId],
+    ) -> InlineVec<(GroupId, Bitmap), MAX_GOSSIP_GROUPS> {
         let mut out: InlineVec<(GroupId, Bitmap), MAX_GOSSIP_GROUPS> = InlineVec::new();
         for offset in 0..self.gossip_windows {
             let idx = (self.head + offset) % self.length;
             for &(group, ref bits) in self.windows[idx].iter() {
+                if waiting.contains(&group.type_id) {
+                    continue;
+                }
                 if let Some((_, existing)) = out.iter_mut().find(|(g, _)| *g == group) {
                     *existing |= bits;
                 } else {
@@ -838,6 +879,8 @@ struct Pair {
     have_ttl: u32,
     push_ttl: u32,
     served: u32,
+    /// The asks open of the peer for the group (`TypeParams::ask_limit`).
+    asks: u16,
     first_push: Timestamp,
     offer_at: Timestamp,
     park: Timestamp,
@@ -853,6 +896,7 @@ impl Pair {
         have_ttl: 0,
         push_ttl: 0,
         served: 0,
+        asks: 0,
         first_push: 0.0,
         offer_at: 0.0,
         park: 0.0,
@@ -867,7 +911,10 @@ impl Pair {
     }
 
     fn is_empty(&self) -> bool {
-        self.present == 0 && self.served == 0 && self.flags & (OFFER_AT | PARK | PROBE_SERVED) == 0
+        self.present == 0 &&
+            self.served == 0 &&
+            self.asks == 0 &&
+            self.flags & (OFFER_AT | PARK | PROBE_SERVED) == 0
     }
 }
 
@@ -1161,6 +1208,28 @@ impl Pairs {
         self.recs.get(key).map_or(0, |pair| pair.served as usize)
     }
 
+    /// The asks open of the pair's peer for its group.
+    pub fn asks(&self, key: &PairKey) -> usize {
+        self.recs.get(key).map_or(0, |pair| pair.asks as usize)
+    }
+
+    /// Counts an ask made of the pair's peer. `false`: the count cannot be
+    /// kept.
+    pub fn add_ask(&mut self, key: PairKey) -> bool {
+        let Some(pair) = self.rec(key) else {
+            return false;
+        };
+        pair.asks = pair.asks.saturating_add(1);
+        true
+    }
+
+    /// An ask of the pair's peer is open no more.
+    pub fn sub_ask(&mut self, key: &PairKey) {
+        if let Some(pair) = self.recs.get_mut(key) {
+            pair.asks = pair.asks.saturating_sub(1);
+        }
+    }
+
     /// Whether the pair has a record or the table has room for one: what a
     /// count of the pair needs.
     #[inline]
@@ -1181,11 +1250,11 @@ impl Pairs {
         }
     }
 
-    /// A pair whose last offer is older than `cutoff`.
-    pub fn expired_offer(&self, cutoff: Timestamp) -> Option<PairKey> {
+    /// A pair whose last offer is older than its type's `cutoff`.
+    pub fn expired_offer(&self, cutoff: impl Fn(TypeId) -> Timestamp) -> Option<PairKey> {
         self.recs
             .iter()
-            .find(|(_, pair)| pair.flags & OFFER_AT != 0 && pair.offer_at < cutoff)
+            .find(|(key, pair)| pair.flags & OFFER_AT != 0 && pair.offer_at < cutoff(key.1.type_id))
             .map(|(&key, _)| key)
     }
 
@@ -1257,14 +1326,20 @@ impl Pairs {
         });
     }
 
-    /// One heartbeat: `HAVE_TTL` and `PUSH_TTL` count down and a park past its
-    /// time ends. A holding that expires goes with what was sent to the
-    /// peer, and is given to `expired`. A pair left with nothing is
-    /// removed.
-    pub fn heartbeat(&mut self, now: Timestamp, mut expired: impl FnMut(PeerId, GroupId, Bitmap)) {
+    /// One heartbeat of every type but `waiting`: `HAVE_TTL` and `PUSH_TTL`
+    /// count down, and a park past its time ends, of any type. A holding
+    /// that expires goes with what was sent to the peer, and is given to
+    /// `expired`. A pair left with nothing is removed.
+    pub fn heartbeat(
+        &mut self,
+        now: Timestamp,
+        waiting: &[TypeId],
+        mut expired: impl FnMut(PeerId, GroupId, Bitmap),
+    ) {
         let (wide, free, having) = (&self.wide, &mut self.free, &mut self.having);
         self.recs.retain(|&(peer, group), pair| {
-            if pair.has(PairBits::Has) {
+            let due = !waiting.contains(&group.type_id);
+            if due && pair.has(PairBits::Has) {
                 if pair.have_ttl > 1 {
                     pair.have_ttl -= 1;
                 } else {
@@ -1282,7 +1357,7 @@ impl Pairs {
                     pair.flags &= !(CLAIM_ALL | COMPLETE);
                 }
             }
-            if pair.has(PairBits::Pushed) {
+            if due && pair.has(PairBits::Pushed) {
                 if pair.push_ttl > 1 {
                     pair.push_ttl -= 1;
                 } else {

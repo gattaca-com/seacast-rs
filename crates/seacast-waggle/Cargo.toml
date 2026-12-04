@@ -5,11 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "The Waggle binding of SEACAST: the message encoding, Waggle's framing, the messages in ObjectPieces"
 
-[features]
-# The mode message that carries a node's pull-only word (`KIND_MODE`,
-# `write_mode`, `Message::Mode`). Not in the specification.
-pull-only = ["seacast-core/pull-only"]
-
 [dependencies]
 seacast-core = { path = "../seacast-core" }
 seacast-codec = { path = "../seacast-codec" }
