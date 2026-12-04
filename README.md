@@ -363,7 +363,7 @@ All tables are sized once, in `SeacastNode::new`, from `CapacityConfig`, and not
 
 A full table refuses a new key instead of failing, and state a peer can make the node keep is admitted against a limit first:
 
-- groups without a header that a peer names: `max_pending_groups` per peer in HAVEs and offers, and as many again in WANTs, each WANT place for `GROUP_TTL` from the group's first naming;
+- groups without a header that a peer names: `max_pending_groups` per peer in HAVEs and offers, each place until the group has a header, or about `GROUP_TTL` after the peer last named it, and as many again in WANTs, each WANT place for `GROUP_TTL` from the group's first naming;
 - groups that are only named and groups that are open: `max_groups` each, counted apart, so naming groups cannot stop real ones from opening;
 - relations on one link: `MAX_RELATIONS` (`TypeParams::max_relations`) pairs of family and colour per type, in any state: relations, GRAFTs not yet answered, backoffs not run out, GRAFTs and PRUNEs owed;
 - answers to one peer: `SERVE_BUDGET` (`NodeConfig::max_served_per_heartbeat`) a heartbeat, besides answers on our own offers and to a claim's probe;

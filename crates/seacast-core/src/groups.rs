@@ -372,6 +372,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             // A place that ran out goes before its group opens (§4.5).
             self.release_wanted_groups(now);
             self.release_wanted_group(&group);
+            self.release_named_group(&group);
             self.drop_beyond(group, h.n);
             self.drop_wants_beyond(group, h.n);
         }

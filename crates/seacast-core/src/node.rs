@@ -825,6 +825,21 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         });
     }
 
+    /// Frees each peer's place for `group` among the unknown groups it named:
+    /// a group with a header is no longer pending (`seacast-lite.md` §8.2).
+    pub(crate) fn release_named_group(&mut self, group: &GroupId) {
+        let slots = &mut self.slots;
+        self.named.retain(|&(peer, ref of), _| {
+            if of == group {
+                if let Some(slot) = slots.get_mut(peer) {
+                    slot.named_count = slot.named_count.saturating_sub(1);
+                }
+                return false;
+            }
+            true
+        });
+    }
+
     /// Frees the WANT places whose lifetime has passed, with the asker's
     /// standing requests, route marks and interest bits for the group
     /// (`seacast.md` §4.5 `release_wanted_groups`).

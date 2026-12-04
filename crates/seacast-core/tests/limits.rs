@@ -741,6 +741,30 @@ fn named_groups_do_not_crowd_out_open_ones() {
     assert_eq!(world.node.chunks.len(), 10);
 }
 
+/// A peer's place among the unknown groups it named ends when the group opens,
+/// from a chunk or from our own publish: the bound counts only groups not yet
+/// resolved, so the peer can name a new one.
+#[test]
+fn a_named_group_frees_its_place_when_it_opens() {
+    let config = NodeConfig { max_pending_groups: 2, ..NodeConfig::default() };
+    let mut world = World::with_config(config, Catalog::new(2, 2), 2, InterestKind::All);
+    for tag in 1..=2 {
+        let mut rpc = Rpc::default();
+        let _ = rpc.haves.push(Have::offer(group(tag), Bitmap::all_bits(2)));
+        world.rpc(1, rpc);
+    }
+    assert!(!world.node.admit_group(1, &group(3)));
+    world.rpc(2, chunk_rpc(chunk(group(1), 0, [0; 32])));
+    assert!(world.node.admit_group(1, &group(3)));
+    assert!(!world.node.admit_group(1, &group(4)));
+    let g = group(2);
+    let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
+    let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
+    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng);
+    assert!(world.node.admit_group(1, &group(4)));
+    assert!(!world.node.admit_group(1, &group(5)));
+}
+
 /// A chunk of a group the domain does not take yet is ignored, and taken once
 /// it does.
 #[test]
