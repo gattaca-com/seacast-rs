@@ -4135,3 +4135,70 @@ fn a_type_has_its_own_bounds_in_a_heartbeat() {
     };
     assert_eq!((served(&mut world, group(30)), served(&mut world, group2(30))), (1, 4));
 }
+
+/// An incoming offer merges into the peer's holdings (`peer_has`), preserving
+/// existing bits and flags, and filters those indices out of outbound offers.
+#[test]
+fn an_offer_merges_into_peer_holdings_and_filters_outbound_offers() {
+    let mut world = World::new(Catalog::new(8, 8), 2, InterestKind::All);
+    let g = group(1);
+    for i in 0..4 {
+        world.rpc(2, chunk_rpc(chunk(g, i, [0; 32])));
+    }
+    world.drain(1);
+
+    // An empty offer leaves no holding entry.
+    let mut empty = Rpc::default();
+    let _ = empty.haves.push(Have::offer(g, Bitmap::EMPTY));
+    world.rpc(1, empty);
+    assert!(world.node.pairs.peer_has(&(1, g)).is_none());
+
+    // Peer 1 first sends a holding for index 0 with `claim_all`, then offers
+    // indices 1 and 2 (which this node already holds).
+    let mut holding = Rpc::default();
+    let _ = holding.haves.push(Have::holding(g, Bitmap::singleton(0), true, false));
+    world.rpc(1, holding);
+
+    let mut offer = Rpc::default();
+    let _ = offer.haves.push(Have::offer(g, Bitmap::from_indices([1, 2])));
+    world.rpc(1, offer);
+
+    let entry = world.node.pairs.peer_has(&(1, g)).expect("holding recorded");
+    assert_eq!(entry.bits, Bitmap::from_indices([0, 1, 2]));
+    assert!(entry.claim_all);
+    assert!(!entry.complete);
+    assert!(world.node.holders.contains(&(g, 1), 1));
+    assert!(world.node.holders.contains(&(g, 2), 1));
+
+    // Announcing 0..4 to peer 1 omits what it held (0) and offered (1, 2).
+    world.node.announce(1, g, Bitmap::all_bits(4), &mut world.env, &world.catalog);
+    let sent = world.drain(1);
+    let offered: Bitmap = sent
+        .iter()
+        .flat_map(|e| e.haves.iter().filter(|h| h.offer && h.group == g))
+        .fold(Bitmap::new(), |acc, h| acc | h.bits);
+    assert_eq!(offered, Bitmap::singleton(3));
+
+    // A peer with no prior holding gets its offered bits recorded without
+    // setting `claim_all` or `complete`, and owed offers filter them out too.
+    let g2 = group(2);
+    let mut offer2 = Rpc::default();
+    let _ = offer2.haves.push(Have {
+        claim_all: true,
+        complete: true,
+        ..Have::offer(g2, Bitmap::from_indices([0, 2]))
+    });
+    world.rpc(1, offer2);
+    let entry2 = world.node.pairs.peer_has(&(1, g2)).expect("offer recorded as holding");
+    assert_eq!(entry2.bits, Bitmap::from_indices([0, 2]));
+    assert!(!entry2.claim_all);
+    assert!(!entry2.complete);
+    world.drain(1);
+    world.node.owe(1, g2, Bitmap::all_bits(4), &mut world.env);
+    let owed_sent: Bitmap = world
+        .drain(1)
+        .iter()
+        .flat_map(|e| e.haves.iter().filter(|h| h.offer && h.group == g2))
+        .fold(Bitmap::new(), |acc, h| acc | h.bits);
+    assert_eq!(owed_sent, Bitmap::from_indices([1, 3]));
+}

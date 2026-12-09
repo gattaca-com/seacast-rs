@@ -37,7 +37,24 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if !self.admit_group(peer, &h.group, prm) {
             return;
         }
-        let have_ttl = prm.availability.have_ttl;
+        self.record_holding(peer, h, env, catalog, rng);
+    }
+
+    /// Merges a validated, admitted `Have` into `peer`'s holdings (`peer_has`),
+    /// updating `holders`, the send window and origin acknowledgements.
+    pub(crate) fn record_holding<E, C, R>(
+        &mut self,
+        peer: PeerId,
+        h: Have,
+        env: &mut E,
+        catalog: &C,
+        rng: &mut R,
+    ) where
+        E: RuntimeEnv<B>,
+        C: ObjectCatalog<B>,
+        R: RngSource,
+    {
+        let have_ttl = catalog.params(h.group.type_id).availability.have_ttl;
         let mut e = self.pairs.peer_has(&(peer, h.group)).unwrap_or_default();
         let newly = h.bits.and_not(&e.bits);
         e.bits |= &h.bits;

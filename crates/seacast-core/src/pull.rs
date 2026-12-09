@@ -362,6 +362,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if !self.admit_group(peer, &g, catalog.params(g.type_id)) {
             return InlineVec::new();
         }
+        if !h.bits.is_empty() {
+            self.record_holding(peer, Have::holding(g, h.bits, false, false), env, catalog, rng);
+        }
 
         let t = g.type_id;
         let now = env.now();
@@ -369,9 +372,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             Some(interest) => interest,
             None => catalog.own_interest(&g),
         };
-        // Nothing is kept of an offer that names nothing this node wants: state for a
-        // group starts with an offer the admission above counts (`offered`, by
-        // `add_offer`).
+        // No pull state is kept for an offer that names nothing this node wants:
+        // its bits are already recorded in `peer_has` above.
         if (h.bits & interest)
             .and_not(&self.groups.bits(&g, GroupBits::Mine).unwrap_or(Bitmap::EMPTY))
             .is_empty()
