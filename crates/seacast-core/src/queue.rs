@@ -540,7 +540,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     where
         C: ObjectCatalog<B>,
     {
-        let mut entry = self.with_owed(peer, entry)?;
+        let mut entry = self.with_owed(peer, entry, catalog)?;
         self.trim_offers(peer, &mut entry, catalog);
         if entry.is_empty() {
             return None;
@@ -618,7 +618,15 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
     /// Attaches owed offers for `peer` to `entry` (`seacast-lite.md` §7.2
     /// `with_owed`).
-    pub fn with_owed(&mut self, peer: PeerId, mut entry: QueueEntry<B>) -> Option<QueueEntry<B>> {
+    pub fn with_owed<C>(
+        &mut self,
+        peer: PeerId,
+        mut entry: QueueEntry<B>,
+        catalog: &C,
+    ) -> Option<QueueEntry<B>>
+    where
+        C: ObjectCatalog<B>,
+    {
         // Only as many groups as the entry has room for leave `owed`: the rest stay
         // owed, and the writer, which runs until the queue and `owed` are both
         // empty, takes them next.
@@ -647,6 +655,16 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return if entry.is_empty() { None } else { Some(entry) };
         }
         for (g, bits) in owed_groups {
+            if catalog.params(g.type_id).availability.full_offers {
+                if self.peer_has_group(peer, &g, catalog) {
+                    continue;
+                }
+                let offer_bits = self.groups.bits(&g, GroupBits::Mine).unwrap_or(Bitmap::EMPTY);
+                if !offer_bits.is_empty() {
+                    entry.add_offer(Have::offer(g, offer_bits));
+                }
+                continue;
+            }
             let pushed_bits = &self.pairs.pushed_bits(&(peer, g));
             let peer_has_bits = &self.pairs.has_bits(&(peer, g));
             let mut b = bits.and_not(pushed_bits).and_not(peer_has_bits);

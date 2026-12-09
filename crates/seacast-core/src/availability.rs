@@ -122,6 +122,26 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             .unwrap_or(Bitmap::EMPTY)
     }
 
+    /// Whether `peer` is known to hold every index of `group`.
+    pub(crate) fn peer_has_group<C>(&self, peer: PeerId, group: &GroupId, catalog: &C) -> bool
+    where
+        C: ObjectCatalog<B>,
+    {
+        let Some(entry) = self.pairs.peer_has(&(peer, *group)) else {
+            return false;
+        };
+        if entry.complete {
+            return true;
+        }
+        let n = self
+            .groups
+            .get(group)
+            .and_then(|r| r.hdr.as_ref())
+            .map(|h| h.n)
+            .or_else(|| catalog.shape_by_group(group).map(|h| h.n));
+        n.is_some_and(|n| n > 0 && Bitmap::all_bits(n).and_not(&entry.bits).is_empty())
+    }
+
     /// Sends an offer `Have(offer = true)` to `peer` for indices in `bits`
     /// (`seacast.md` §4.4 `announce`).
     pub fn announce<E, C>(
@@ -135,6 +155,20 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
+        if catalog.params(group.type_id).availability.full_offers {
+            if self.peer_has_group(peer, &group, catalog) {
+                return;
+            }
+            let offer_bits = self.groups.bits(&group, GroupBits::Mine).unwrap_or(Bitmap::EMPTY);
+            if offer_bits.is_empty() {
+                return;
+            }
+            let offer = Have::offer(group, offer_bits);
+            if !self.enqueue(peer, Queued::from_have(offer), false, env) {
+                self.owe(peer, group, offer_bits, env);
+            }
+            return;
+        }
         let pushed_bits = &self.pairs.pushed_bits(&(peer, group));
         let peer_has_bits = &self.pairs.has_bits(&(peer, group));
         let interest = self.interest_of_peer(peer, &group, catalog);
@@ -162,7 +196,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         let fam = catalog.family(&group);
         self.for_each(PeerSet::Unrelated(t, fam, prm.relations.m.max(1)), |node, q| {
-            if node.wants_from_me(q, &group, catalog).has(index) {
+            if prm.availability.full_offers || node.wants_from_me(q, &group, catalog).has(index) {
                 node.announce(q, group, Bitmap::singleton(index), env, catalog);
             }
         });

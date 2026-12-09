@@ -183,7 +183,15 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     self.owe(q, g, Bitmap::singleton(i), env);
                 }
             }
-            self.offer_forwarded((g, i), pushees, &targets, cand, env, catalog, rng);
+            let full_offers = catalog.params(t).availability.full_offers;
+            let offer_cand = |node: &Self, q: PeerId| {
+                if full_offers {
+                    q != from_peer && !node.peer_has_group(q, &g, catalog)
+                } else {
+                    cand(node, q)
+                }
+            };
+            self.offer_forwarded((g, i), pushees, &targets, offer_cand, env, catalog, rng);
             self.peer_scratch = targets;
             self.announce_extra(g, i, env, catalog);
         }

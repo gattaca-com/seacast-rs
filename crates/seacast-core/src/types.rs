@@ -415,6 +415,11 @@ pub struct AvailabilityParams {
     /// Fraction of non-related eligible peers sampled for gossip
     /// (`GOSSIP_FACTOR = 0.25`).
     pub gossip_factor: f64,
+    /// Send every index this node holds of the group (`Mine`) in each offer,
+    /// without subtracting what the peer holds or was pushed. No offer is sent
+    /// when the peer is known to hold every index of the group. Not in the
+    /// specification.
+    pub full_offers: bool,
     /// Adapt outbound offers to live connection status
     /// (`SeacastNode::set_link_slow`): cap coded-group offers to slow links at
     /// write time to `slow_offer_pct` of `N`.
@@ -432,6 +437,7 @@ impl Default for AvailabilityParams {
             have_ttl: 3,
             d_lazy: 6,
             gossip_factor: 0.25,
+            full_offers: false,
             link_adaptive: false,
         }
     }
@@ -832,6 +838,7 @@ impl TypeParams {
         params.push.fan_in = 1;
         params.availability.announce_extra = AnnounceWidth::AllJoined;
         params.availability.source_offers = SourceOffers::Publish;
+        params.availability.full_offers = true;
         params.pull.start_delay = 0.050;
         params.pull.serve_limit = usize::MAX;
         params.pull.ask_limit = 1;

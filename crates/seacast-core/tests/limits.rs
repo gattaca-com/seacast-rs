@@ -4202,3 +4202,111 @@ fn an_offer_merges_into_peer_holdings_and_filters_outbound_offers() {
         .fold(Bitmap::new(), |acc, h| acc | h.bits);
     assert_eq!(owed_sent, Bitmap::from_indices([1, 3]));
 }
+
+/// With `AvailabilityParams::full_offers`, an outbound offer carries every
+/// index this node holds of the group without subtracting what the peer holds
+/// or was pushed, and is suppressed only when the peer is known to hold every
+/// index of the group.
+#[test]
+fn full_offers_sends_all_held_bits_unless_peer_has_full_group() {
+    assert!(!TypeParams::seacast().availability.full_offers);
+    assert!(!TypeParams::pull_only().availability.full_offers);
+    assert!(TypeParams::woof(16_384).availability.full_offers);
+    assert!(TypeParams::woof_pull_only(16_384).availability.full_offers);
+
+    let mut params = TypeParams::seacast();
+    params.availability.full_offers = true;
+    let mut world = World::new(Catalog::of(8, 8, params), 2, InterestKind::All);
+    let g = group(1);
+    for i in 0..4 {
+        world.rpc(2, chunk_rpc(chunk(g, i, [0; 32])));
+    }
+    world.drain(1);
+
+    let drain_offers = |world: &mut World, peer: PeerId, of: GroupId| {
+        world
+            .drain(peer)
+            .into_iter()
+            .flat_map(|e| e.haves.into_iter().filter(move |h| h.offer && h.group == of))
+            .collect::<Vec<_>>()
+    };
+
+    // Peer 1 holds all four bits we hold (0..4) and was pushed 2, but does not
+    // hold the whole 8-chunk group: offers still go out with all held bits.
+    let mut rpc = Rpc::default();
+    let _ = rpc.haves.push(Have::offer(g, Bitmap::all_bits(4)));
+    world.rpc(1, rpc);
+    world.node.note_push(1, g, 2, world.env.now, &world.catalog);
+    world.drain(1);
+
+    world.node.announce(1, g, Bitmap::singleton(0), &mut world.env, &world.catalog);
+    let offers = drain_offers(&mut world, 1, g);
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].bits, Bitmap::all_bits(4));
+
+    world.node.owe(1, g, Bitmap::singleton(0), &mut world.env);
+    let owed = drain_offers(&mut world, 1, g);
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].bits, Bitmap::all_bits(4));
+
+    // Once peer 1 holds all 8 indices of the group, both announce and owed
+    // offers are suppressed.
+    let mut rpc = Rpc::default();
+    let _ = rpc.haves.push(Have::offer(g, Bitmap::from_indices(4..8)));
+    world.rpc(1, rpc);
+    world.drain(1);
+
+    world.node.announce(1, g, Bitmap::all_bits(4), &mut world.env, &world.catalog);
+    assert!(drain_offers(&mut world, 1, g).is_empty());
+
+    world.node.owe(1, g, Bitmap::all_bits(4), &mut world.env);
+    assert!(drain_offers(&mut world, 1, g).is_empty());
+
+    // A peer whose holding marks the group `complete` is also suppressed.
+    let g2 = group(2);
+    world.rpc(2, chunk_rpc(chunk(g2, 0, [0; 32])));
+    world.drain(1);
+    let mut rpc = Rpc::default();
+    let _ = rpc.haves.push(Have::holding(g2, Bitmap::singleton(0), false, true));
+    world.rpc(1, rpc);
+    world.drain(1);
+
+    world.node.announce(1, g2, Bitmap::singleton(0), &mut world.env, &world.catalog);
+    assert!(drain_offers(&mut world, 1, g2).is_empty());
+
+    world.node.owe(1, g2, Bitmap::singleton(0), &mut world.env);
+    assert!(drain_offers(&mut world, 1, g2).is_empty());
+
+    // Forwarding a chunk peer 1 already holds still sends a full offer to peer
+    // 1 while peer 1 is incomplete, and sends none once peer 1 is complete.
+    let g3 = group(3);
+    let mut woof = TypeParams::woof_pull_only(16_384);
+    woof.availability.announce_extra = seacast_core::AnnounceWidth::AllJoined;
+    let mut fwd = World::new(Catalog::of(4, 4, woof), 2, InterestKind::All);
+    assert!(fwd.node.relation_added(1, TYPE, 0, 0, &mut fwd.env, &fwd.catalog));
+    assert!(fwd.node.relation_added(2, TYPE, 0, 0, &mut fwd.env, &fwd.catalog));
+    fwd.drain(1);
+    fwd.drain(2);
+    fwd.rpc(2, chunk_rpc(chunk(g3, 0, [0; 32])));
+    fwd.drain(1);
+
+    let mut rpc = Rpc::default();
+    let _ = rpc.haves.push(Have::offer(g3, Bitmap::singleton(1)));
+    fwd.rpc(1, rpc);
+    fwd.drain(1);
+
+    // Peer 2 delivers chunk 1, which peer 1 already offered: peer 1 is not
+    // complete, so forwarding still offers peer 1 all held bits (0, 1).
+    fwd.rpc(2, chunk_rpc(chunk(g3, 1, [0; 32])));
+    let offers = drain_offers(&mut fwd, 1, g3);
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].bits, Bitmap::from_indices([0, 1]));
+
+    // Once peer 1 holds all 4 chunks, forwarding chunk 2 sends no offer.
+    let mut rpc = Rpc::default();
+    let _ = rpc.haves.push(Have::offer(g3, Bitmap::all_bits(4)));
+    fwd.rpc(1, rpc);
+    fwd.drain(1);
+    fwd.rpc(2, chunk_rpc(chunk(g3, 2, [0; 32])));
+    assert!(drain_offers(&mut fwd, 1, g3).is_empty());
+}
