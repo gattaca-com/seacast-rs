@@ -4212,7 +4212,7 @@ fn full_offers_sends_all_held_bits_unless_peer_has_full_group() {
     assert!(!TypeParams::seacast().availability.full_offers);
     assert!(!TypeParams::pull_only().availability.full_offers);
     assert!(TypeParams::woof(16_384).availability.full_offers);
-    assert!(TypeParams::woof_pull_only(16_384).availability.full_offers);
+    assert!(!TypeParams::woof_pull_only(16_384).availability.full_offers);
 
     let mut params = TypeParams::seacast();
     params.availability.full_offers = true;
@@ -4281,6 +4281,7 @@ fn full_offers_sends_all_held_bits_unless_peer_has_full_group() {
     // 1 while peer 1 is incomplete, and sends none once peer 1 is complete.
     let g3 = group(3);
     let mut woof = TypeParams::woof_pull_only(16_384);
+    woof.availability.full_offers = true;
     woof.availability.announce_extra = seacast_core::AnnounceWidth::AllJoined;
     let mut fwd = World::new(Catalog::of(4, 4, woof), 2, InterestKind::All);
     assert!(fwd.node.relation_added(1, TYPE, 0, 0, &mut fwd.env, &fwd.catalog));

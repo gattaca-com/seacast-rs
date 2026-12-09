@@ -857,11 +857,13 @@ impl TypeParams {
     }
 
     /// WOOF with unsolicited chunk sends disabled, including at publish.
-    /// Offers are eligible for requests immediately.
+    /// Offers are eligible for requests immediately and filter out what the
+    /// peer holds (`full_offers = false`).
     pub fn woof_pull_only(chunk_bytes: usize) -> Self {
         let mut params = Self::woof(chunk_bytes);
         params.push.eager = false;
         params.push.push_phase = 0.0;
+        params.availability.full_offers = false;
         params.pull.start_delay = 0.0;
         params
     }
