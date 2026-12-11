@@ -117,12 +117,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         Some(Have::offer(group, told | bits))
     }
 
-    pub(crate) fn on_announce_tick<E: RuntimeEnv<B>, C: ObjectCatalog<B>>(
+    pub(crate) fn on_announce_tick<E: RuntimeEnv<B>, C: ObjectCatalog<B>, R: RngSource>(
         &mut self,
         group: GroupId,
         at_bits: u64,
         env: &mut E,
         catalog: &C,
+        rng: &mut R,
     ) {
         let now = env.now();
         let prm = catalog.params(group.type_id).availability;
@@ -142,19 +143,26 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return;
         }
 
-        let after = rec.announce_cursor;
-        let end = (now + prm.announce_interval).max(now.next_up());
-        let mut cursor = after;
-        let mut left = prm.announce_peers_per_tick;
-        let mut pending = false;
+        let cursor = rec.announce_cursor;
         let servable = self.servable_bits(&group);
         if servable.is_empty() {
             return;
         }
         let links = self.links(group.type_id);
+        let Some(start) = cursor.or_else(|| {
+            self.choose_one(links, rng, |peer| {
+                self.pending_have(peer, group, servable, catalog).is_some()
+            })
+        }) else {
+            return;
+        };
+        let end = (now + prm.announce_interval).max(now.next_up());
+        let mut cursor = start;
+        let mut left = prm.announce_peers_per_tick;
+        let mut pending = false;
         for wrapped in [false, true] {
             self.walk(links, |node, peer| {
-                if wrapped != after.is_some_and(|last| peer <= last) ||
+                if wrapped != (peer < start) ||
                     node.pending_have(peer, group, servable, catalog).is_none()
                 {
                     return true;
@@ -162,18 +170,18 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 pending = true;
                 if node.enqueue(peer, Queued::PacedHave { group, until: end.to_bits() }, true, env)
                 {
-                    cursor = Some(peer);
+                    cursor = peer + 1;
                     left -= 1;
                 }
                 left != 0
             });
-            if left == 0 || after.is_none() {
+            if left == 0 || start == 0 {
                 break;
             }
         }
         if pending {
             let rec = self.groups.rec(group);
-            rec.announce_cursor = cursor;
+            rec.announce_cursor = Some(cursor);
             rec.announce_at = end;
             Self::arm_announcement(group, rec, env);
         }

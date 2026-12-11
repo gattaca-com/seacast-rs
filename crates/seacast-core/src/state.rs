@@ -470,6 +470,7 @@ pub struct Group {
     /// Next allowed announcement tick and expiry of the current batch.
     pub(crate) announce_at: Timestamp,
     pub(crate) announce_armed: bool,
+    /// First peer ID to scan, initially drawn from eligible peers.
     pub(crate) announce_cursor: Option<PeerId>,
     // Claims, deferral, probe and repair sampling (`seacast.md` §3, §4.6)
     pub reconsider_at: Option<u64>,

@@ -842,7 +842,7 @@ impl TypeParams {
     /// WOOF dissemination with a 250 ms relay push phase and a 50 ms
     /// request delay. The host keeps the topic's relation. The source
     /// starts its announcement sweep at publish and announces to at most
-    /// four peers per group every 50 ms. Source, relay and rebuilt pushes
+    /// six peers per group every 50 ms. Source, relay and rebuilt pushes
     /// use `PUSH_PEERS = 2`. Pull asks rarest-first, requests one index per
     /// peer and group (`MAX_REQUESTS_PER_PEER = 1`), and takes up another as a
     /// chunk comes. It asks another peer after
@@ -868,7 +868,7 @@ impl TypeParams {
         params.availability.announce_extra = AnnounceWidth::AllJoined;
         params.availability.source_offers = SourceOffers::Publish;
         params.availability.full_offers = true;
-        params.availability.announce_peers_per_tick = 4;
+        params.availability.announce_peers_per_tick = 6;
         params.availability.announce_interval = 0.050;
         params.pull.start_delay = 0.050;
         params.pull.request_before_authentication = true;

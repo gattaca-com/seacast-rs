@@ -3621,14 +3621,14 @@ fn the_ask_window_follows_the_bytes_of_a_chunk_held() {
 fn woof_announcements_revisit_peers_for_chunks_received_mid_sweep() {
     for params in [TypeParams::woof(16_384), TypeParams::woof_pull_only(16_384)] {
         let availability = params.availability;
-        assert_eq!(availability.announce_peers_per_tick, 4);
+        assert_eq!(availability.announce_peers_per_tick, 6);
         assert_eq!(availability.announce_interval, 0.050);
-        let mut world = World::new(Catalog::of(4, 4, params), 7, InterestKind::All);
+        let mut world = World::new(Catalog::of(4, 4, params), 9, InterestKind::All);
         let g = group(1);
         let started = world.env.now;
         let drain = |world: &mut World| {
             let mut announced = Vec::new();
-            for peer in 1..=7 {
+            for peer in 1..=9 {
                 for entry in world.drain(peer) {
                     announced.extend(entry.haves.iter().map(|h| (peer, h.bits)));
                 }
@@ -3636,27 +3636,29 @@ fn woof_announcements_revisit_peers_for_chunks_received_mid_sweep() {
             announced
         };
 
-        world.rpc(7, chunk_rpc(chunk(g, 0, [0; 32])));
+        world.rpc(9, chunk_rpc(chunk(g, 0, [0; 32])));
+        // This seed picks peer 8. The first batch wraps around to peer 1.
+        world.rng = SplitMix64::new(7);
         world.run_announcement_timers();
         let only0 = Bitmap::singleton(0);
-        assert_eq!(drain(&mut world), [(1, only0), (2, only0), (3, only0), (4, only0)]);
+        assert_eq!(drain(&mut world), [1, 2, 3, 4, 5, 8].map(|peer| (peer, only0)));
 
         let both = Bitmap::all_bits(2);
         world.env.now = started + 0.025;
-        world.rpc(7, chunk_rpc(chunk(g, 1, [0; 32])));
+        world.rpc(9, chunk_rpc(chunk(g, 1, [0; 32])));
         let mut rpc = Rpc::default();
         let _ = rpc.haves.push(Have::holding(g, both, false, false));
-        world.rpc(5, rpc);
+        world.rpc(6, rpc);
         world.run_announcement_timers();
         assert!(drain(&mut world).is_empty());
 
         world.env.now = started + 0.050;
         world.run_announcement_timers();
-        assert_eq!(drain(&mut world), [(1, both), (2, both), (3, both), (6, both)]);
+        assert_eq!(drain(&mut world), [1, 2, 3, 4, 7, 8].map(|peer| (peer, both)));
 
         world.env.now += 0.050;
         world.run_announcement_timers();
-        assert_eq!(drain(&mut world), [(4, both)]);
+        assert_eq!(drain(&mut world), [(5, both)]);
         world.env.now += 0.050;
         world.run_announcement_timers();
         assert!(drain(&mut world).is_empty());
@@ -3684,17 +3686,18 @@ fn a_delayed_writer_retries_an_expired_announcement_in_a_later_batch() {
         &world.catalog,
         &mut world.rng,
     );
-    world.run_announcement_timers();
-    assert!(world.drain(2).is_empty());
-
-    world.env.now += 0.050;
+    world.rng = SplitMix64::new(7);
     world.run_announcement_timers();
     assert!(world.drain(1).is_empty());
-    assert_eq!(world.drain(2)[0].haves[0].bits, Bitmap::singleton(0));
 
     world.env.now += 0.050;
     world.run_announcement_timers();
+    assert!(world.drain(2).is_empty());
     assert_eq!(world.drain(1)[0].haves[0].bits, Bitmap::singleton(0));
+
+    world.env.now += 0.050;
+    world.run_announcement_timers();
+    assert_eq!(world.drain(2)[0].haves[0].bits, Bitmap::singleton(0));
 }
 
 #[test]
@@ -4122,7 +4125,9 @@ fn start_delay_early_timer_rearms_and_full_retry_armed_falls_back_to_heartbeat()
 fn woof_push_and_pull_only_policies_coexist_on_one_node() {
     let mut catalog = Catalog::of(4, 2, TypeParams::woof(16_384));
     catalog.second = Some(TypeParams::woof_pull_only(16_384));
-    let mut config = NodeConfig { uplink_bps: 1000e6, ..NodeConfig::default() };
+    // Count the push budget independently of which peers prior pushes put at K.
+    let mut config =
+        NodeConfig { uplink_bps: 1000e6, project_enabled: false, ..NodeConfig::default() };
     config.capacities.max_types = 2;
     let mut world = World::with_config(config, catalog, 4, InterestKind::All);
     for peer in 1..=4 {
