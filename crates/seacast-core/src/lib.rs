@@ -41,6 +41,7 @@ pub use collections::{
     MAX_JOINED_TYPES, MAX_PROJECTED, PeerSets, PeerSlab, PreallocDeque, PreallocMap, PreallocSet,
     PreallocVec,
 };
+pub use groups::ChunkTableFull;
 pub use message::{
     ChunkMsg, Control, Evidence, Graft, Have, Join, Prune, QueueEntry, Queued, Rpc, Want,
 };
@@ -316,19 +317,19 @@ mod tests {
         let mut rpc0 = Rpc::default();
         let _ = rpc0.joins.push(peer_join);
         rpc0.chunk = Some(c0);
-        node.on_frame(1, rpc0, &mut env, &mut catalog, &mut rng, &mut defer_store);
+        node.on_frame(1, rpc0, &mut env, &mut catalog, &mut rng, &mut defer_store).unwrap();
 
         let rpc1 = Rpc { chunk: Some(c1), ..Default::default() };
-        node.on_frame(1, rpc1, &mut env, &mut catalog, &mut rng, &mut defer_store);
+        node.on_frame(1, rpc1, &mut env, &mut catalog, &mut rng, &mut defer_store).unwrap();
 
-        node.decode_group(group, &mut env, &mut catalog, &mut rng);
+        node.decode_group(group, &mut env, &mut catalog, &mut rng).unwrap();
 
         // 4. Receive Have and Want messages and drain writer queue
         let mut rpc_have = Rpc::default();
         let _ = rpc_have.joins.push(peer_join);
         let _ = rpc_have.haves.push(Have::holding(group, Bitmap::singleton(0), false, false));
         let _ = rpc_have.wants.push(Want::pull_ask(Ask { group, index: 2 }));
-        node.on_frame(2, rpc_have, &mut env, &mut catalog, &mut rng, &mut defer_store);
+        node.on_frame(2, rpc_have, &mut env, &mut catalog, &mut rng, &mut defer_store).unwrap();
 
         while let DispatchOutcome::Send(_) = node.next_to_send(2, &mut env, &catalog) {}
 

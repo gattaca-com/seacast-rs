@@ -5,6 +5,7 @@ use crate::{
         InlineVec, MAX_ENTRY_CONTROL, PeerSets, PeerSlab, PreallocDeque, PreallocMap, PreallocSet,
         PreallocVec,
     },
+    groups::ChunkTableFull,
     message::{ChunkMsg, Control, Join, Queued, Rpc, Want},
     pull::PullState,
     push::PushState,
@@ -359,20 +360,22 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         catalog: &mut C,
         rng: &mut R,
         deferred_store: &mut D,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
         R: RngSource,
         D: DeferredStore<B>,
     {
-        self.on_frame_part(peer, rpc, false, env, catalog, rng, deferred_store);
+        self.on_frame_part(peer, rpc, false, env, catalog, rng, deferred_store).1
     }
 
     /// [`on_frame`](Self::on_frame) for a binding whose frame holds more than
     /// an `Rpc` does, as a gossipsub RPC: the host hands the frame over in
     /// parts, its holdings in the last ones. `offered`: an earlier part of
     /// the frame bore an offer, so the frame is counted already for that
-    /// offer's type (§4.3). Returns `offered` for the next part.
+    /// offer's type (§4.3). Returns `offered` for the next part and the chunk
+    /// admission result.
     #[allow(clippy::too_many_arguments)]
     pub fn on_frame_part<E, C, R, D>(
         &mut self,
@@ -383,7 +386,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         catalog: &mut C,
         rng: &mut R,
         deferred_store: &mut D,
-    ) -> bool
+    ) -> (bool, Result<(), ChunkTableFull>)
     where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
@@ -396,11 +399,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // Chunks and holdings are taken on any link for types this node runs;
         // GRAFT, PRUNE, offers and WANTs require the link to have joined the
         // type (`seacast.md` §2, §4.1).
-        if let Some(f) = rpc.chunk {
-            if catalog.joined_types().contains(&f.group.type_id) {
-                self.on_chunk(peer, f, env, catalog, rng, deferred_store);
+        let result = match rpc.chunk {
+            Some(f) if catalog.joined_types().contains(&f.group.type_id) => {
+                self.on_chunk(peer, f, env, catalog, rng, deferred_store)
             }
-        }
+            _ => Ok(()),
+        };
         // One WANT per group: an offer's asks are bits of one bitmap, so none is left
         // behind.
         let mut asks: InlineVec<Want, MAX_ENTRY_CONTROL> = InlineVec::new();
@@ -449,7 +453,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             }
         }
         self.respond(peer, &asks, &answers, env);
-        offered
+        (offered, result)
     }
 
     /// Records that `peer` does not want the chunk `id`: an ask of it by id

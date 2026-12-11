@@ -360,14 +360,9 @@ impl World {
     }
 
     fn rpc(&mut self, peer: PeerId, rpc: Rpc<Vec<u8>>) {
-        self.node.on_frame(
-            peer,
-            rpc,
-            &mut self.env,
-            &mut self.catalog,
-            &mut self.rng,
-            &mut self.store,
-        );
+        self.node
+            .on_frame(peer, rpc, &mut self.env, &mut self.catalog, &mut self.rng, &mut self.store)
+            .unwrap();
     }
 
     fn heartbeat(&mut self) {
@@ -759,8 +754,14 @@ fn a_chunk_waits_for_its_verdict() {
 
     let (env, catalog, rng, store) =
         (&mut world.env, &mut world.catalog, &mut world.rng, &mut world.store);
-    world.node.on_validated(from, first, ValidationResult::Accept, env, catalog, rng, store);
-    world.node.on_validated(from, second, ValidationResult::Reject, env, catalog, rng, store);
+    world
+        .node
+        .on_validated(from, first, ValidationResult::Accept, env, catalog, rng, store)
+        .unwrap();
+    world
+        .node
+        .on_validated(from, second, ValidationResult::Reject, env, catalog, rng, store)
+        .unwrap();
     assert!(world.node.chunks.contains_key(&(g, 0)) && !world.node.chunks.contains_key(&(g, 1)));
     assert!(world.node.verifying.is_empty());
     // The accepted chunk is claimed to its sender; the rejected one is seen, so
@@ -813,7 +814,7 @@ fn a_named_group_frees_its_place_when_it_opens() {
     let g = group(2);
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng);
+    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng).unwrap();
     assert!(world.node.admit_group(1, &group(4), world.catalog.params(group(4).type_id)));
     assert!(!world.node.admit_group(1, &group(5), world.catalog.params(group(5).type_id)));
 }
@@ -850,7 +851,7 @@ fn a_validated_header_resumes_its_deferred_chunks() {
     world.catalog.header_validated = true;
     let (env, catalog, rng, store) =
         (&mut world.env, &mut world.catalog, &mut world.rng, &mut world.store);
-    world.node.on_groups_authenticated(&[cell], env, catalog, rng, store);
+    world.node.on_groups_authenticated(&[cell], env, catalog, rng, store).unwrap();
     assert!(world.node.chunks.contains_key(&(cell, 0)));
     assert_eq!((world.node.pending.len(), world.node.pending_ids.len()), (1, 1));
     assert!(!world.node.tied_to_root(1, Ask { group: cell, index: 0 }));
@@ -1382,7 +1383,7 @@ fn a_source_offers_at_the_acknowledgement() {
         let g = group(1);
         let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
         let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-        world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng);
+        world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng).unwrap();
         // Each chunk goes to its budget of links, and nobody is offered anything.
         let mut pushed = [0usize; 2];
         let mut unpushed = Vec::new();
@@ -1917,7 +1918,10 @@ fn a_result_for_a_closed_connection_is_not_the_next_ones() {
 
     let (env, catalog, rng, store) =
         (&mut world.env, &mut world.catalog, &mut world.rng, &mut world.store);
-    world.node.on_validated(from, first, ValidationResult::Reject, env, catalog, rng, store);
+    world
+        .node
+        .on_validated(from, first, ValidationResult::Reject, env, catalog, rng, store)
+        .unwrap();
     assert_eq!(world.env.penalties, 0);
     assert!(world.node.verifying.is_empty() && world.node.seen_ids.is_empty());
 
@@ -2027,13 +2031,46 @@ fn a_chunk_not_stored_is_not_counted() {
     config.capacities.max_stored_chunks = 2;
     let mut world = World::with_config(config, Catalog::new(8, 8), 1, InterestKind::All);
     let g = group(1);
-    for index in 0..3 {
+    for index in 0..2 {
         world.rpc(1, chunk_rpc(chunk(g, index, [0; 32])));
     }
+    let overflow = chunk(g, 2, [0; 32]);
+    let result = world.node.on_frame(
+        1,
+        chunk_rpc(overflow.clone()),
+        &mut world.env,
+        &mut world.catalog,
+        &mut world.rng,
+        &mut world.store,
+    );
+    assert_eq!(result, Err(seacast_core::ChunkTableFull));
+    assert!(!world.node.seen_ids.contains(&overflow.cached_id));
+    assert_eq!(world.env.penalties, 0);
     let two = Bitmap::all_bits(2);
     assert_eq!(world.node.chunks.len(), 2);
     assert_eq!(world.node.groups.bits(&g, GroupBits::Received), Some(two));
     assert_eq!(world.node.groups.bits(&g, GroupBits::Mine), Some(two));
+}
+
+#[test]
+fn publication_can_retry_after_the_chunk_table_fills() {
+    use seacast_core::ChunkTableFull;
+    let mut config = NodeConfig::default();
+    config.capacities.max_stored_chunks = 2;
+    let mut world = World::with_config(config, Catalog::new(2, 2), 1, InterestKind::All);
+    let held = group(1);
+    let publish = group(2);
+    world.rpc(1, chunk_rpc(chunk(held, 0, [0; 32])));
+    let shards = [chunk(publish, 0, [0; 32]), chunk(publish, 1, [0; 32])];
+    let shape = Shape { n: 2, k: 2 };
+    let (node, env, catalog, rng, store) =
+        (&mut world.node, &mut world.env, &world.catalog, &mut world.rng, &mut world.store);
+    assert_eq!(node.publish(publish, shape, &shards, env, catalog, rng), Err(ChunkTableFull));
+    assert!(node.group_state(&publish).is_none());
+    assert_eq!((node.chunks.len(), node.known_id.len()), (1, 1));
+    node.end_group(held, env, catalog, store);
+    node.publish(publish, shape, &shards, env, catalog, rng).unwrap();
+    assert_eq!(node.groups.bits(&publish, GroupBits::Mine), Some(Bitmap::all_bits(2)));
 }
 
 /// A GRAFT for a relation the tables cannot keep is answered no.
@@ -2363,7 +2400,7 @@ fn an_adaptive_source_pushes_every_target_it_notes() {
     let g = group(1);
     let shards: Vec<_> = (0..4).map(|i| chunk(g, i, [0; 32])).collect();
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-    world.node.publish(g, Shape { n: 4, k: 4 }, &shards, env, catalog, rng);
+    world.node.publish(g, Shape { n: 4, k: 4 }, &shards, env, catalog, rng).unwrap();
     let mut copies = [0usize; 4];
     for peer in 1..=6 {
         let sent = world.drain(peer).iter().filter_map(|e| e.chunk.as_ref()).fold(
@@ -2412,7 +2449,7 @@ fn an_adaptive_source_stripes_over_the_links_that_keep_up() {
         }
         let shards: Vec<_> = (0..4).map(|i| chunk(g, i, [0; 32])).collect();
         let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-        world.node.publish(g, Shape { n: 4, k: 4 }, &shards, env, catalog, rng);
+        world.node.publish(g, Shape { n: 4, k: 4 }, &shards, env, catalog, rng).unwrap();
         let pushed: Vec<usize> = (1..=6)
             .map(|peer| world.drain(peer).iter().filter(|e| e.chunk.is_some()).count())
             .collect();
@@ -2808,7 +2845,7 @@ fn a_decode_answers_the_standing_wants_of_its_group() {
     }
     world.drain(2);
     let (env, catalog, rng) = (&mut world.env, &mut world.catalog, &mut world.rng);
-    world.node.decode_group(g, env, catalog, rng);
+    world.node.decode_group(g, env, catalog, rng).unwrap();
     let answers = world
         .drain(2)
         .into_iter()
@@ -2837,7 +2874,7 @@ fn a_probe_that_finds_its_claimant_decoding_is_answered_once_stored() {
     assert_eq!(world.node.probe_waiting_of.len(), 1);
 
     let (env, catalog, rng) = (&mut world.env, &mut world.catalog, &mut world.rng);
-    world.node.decode_group(g, env, catalog, rng);
+    world.node.decode_group(g, env, catalog, rng).unwrap();
     let answers = world
         .drain(2)
         .into_iter()
@@ -2941,7 +2978,7 @@ fn a_pull_only_source_offers_at_publish() {
     let g = group(1);
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng);
+    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng).unwrap();
     for peer in 1..=4 {
         let sent = world.drain(peer);
         assert!(sent.iter().all(|e| e.chunk.is_none()));
@@ -2966,7 +3003,7 @@ fn a_source_may_offer_at_publish() {
     let g = group(1);
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng);
+    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng).unwrap();
     for peer in 1..=4 {
         let sent = world.drain(peer);
         let pushed =
@@ -3001,7 +3038,7 @@ fn a_push_is_noted_under_every_group_it_fills() {
     let mut world = World::new(catalog, 4, InterestKind::All);
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng);
+    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng).unwrap();
     let mut noted = 0;
     for peer in 1..=4 {
         for f in world.drain(peer).iter().filter_map(|e| e.chunk.as_ref()) {
@@ -3021,7 +3058,7 @@ fn the_first_push_of_a_group_to_a_peer_is_marked() {
     let g = group(1);
     let shards: Vec<_> = (0..4).map(|i| chunk(g, i, [0; 32])).collect();
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-    world.node.publish(g, Shape { n: 4, k: 4 }, &shards, env, catalog, rng);
+    world.node.publish(g, Shape { n: 4, k: 4 }, &shards, env, catalog, rng).unwrap();
     let (mut pushed, mut marked, mut reached) = (0, 0, 0);
     for peer in 1..=4 {
         let firsts: Vec<bool> = world
@@ -3086,7 +3123,7 @@ fn a_second_id_for_a_received_index_is_not_forwarded() {
     let c0_rebuilt = chunk(g2, 0, [2; 32]);
     let rebuilt = [c0_rebuilt.clone(), c1];
     let (env, catalog, rng) = (&mut world.env, &mut world.catalog, &mut world.rng);
-    world.node.on_decoded(g2, Some(vec![0]), &rebuilt, env, catalog, rng);
+    world.node.on_decoded(g2, Some(vec![0]), &rebuilt, env, catalog, rng).unwrap();
     for peer in 1..=3 {
         world.drain(peer);
     }
@@ -3196,7 +3233,7 @@ fn publish_answers_standing_requests() {
 
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng);
+    world.node.publish(g, Shape { n: 2, k: 2 }, &shards, env, catalog, rng).unwrap();
     let answered: Vec<u32> = world
         .drain(1)
         .iter()
@@ -3353,7 +3390,7 @@ fn a_frame_in_parts_counts_once() {
     for tag in 1..=3 {
         let mut rpc = Rpc::default();
         let _ = rpc.haves.push(Have::offer(group(tag), Bitmap::all_bits(8)));
-        offered = world.node.on_frame_part(
+        let (next, result) = world.node.on_frame_part(
             1,
             rpc,
             offered,
@@ -3362,6 +3399,8 @@ fn a_frame_in_parts_counts_once() {
             &mut world.rng,
             &mut world.store,
         );
+        result.unwrap();
+        offered = next;
     }
     assert!(offered);
     assert_eq!(world.node.slots.get(1).unwrap().beat(TYPE).ihave_frames, 1);
@@ -3419,7 +3458,7 @@ fn a_forwarder_pushes_within_the_push_phase() {
     let mut world = world(0.0);
     let shards = [chunk(group(2), 0, [0; 32]), chunk(group(2), 1, [0; 32])];
     let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-    world.node.publish(group(2), Shape { n: 2, k: 2 }, &shards, env, catalog, rng);
+    world.node.publish(group(2), Shape { n: 2, k: 2 }, &shards, env, catalog, rng).unwrap();
     let pushes: u32 = (1..=4).map(|p| pushed_and_offered(&world.drain(p)).0.popcount()).sum();
     assert_eq!(pushes, 2 * 3);
 }
@@ -3540,7 +3579,7 @@ fn the_rarest_index_is_asked_for_first() {
         world.catalog.gated = false;
         let (env, catalog, rng, store) =
             (&mut world.env, &mut world.catalog, &mut world.rng, &mut world.store);
-        world.node.on_groups_authenticated(&[g], env, catalog, rng, store);
+        world.node.on_groups_authenticated(&[g], env, catalog, rng, store).unwrap();
         [1, 2, 3].map(|peer| asked(&world.drain(peer)))
     };
     let only = |index: u32| Bitmap::singleton(index);
@@ -3678,14 +3717,17 @@ fn a_delayed_writer_retries_an_expired_announcement_in_a_later_batch() {
     params.availability.announce_peers_per_tick = 1;
     let mut world = World::new(Catalog::of(1, 1, params), 2, InterestKind::All);
     let g = group(1);
-    world.node.publish(
-        g,
-        Shape { n: 1, k: 1 },
-        &[chunk(g, 0, [0; 32])],
-        &mut world.env,
-        &world.catalog,
-        &mut world.rng,
-    );
+    world
+        .node
+        .publish(
+            g,
+            Shape { n: 1, k: 1 },
+            &[chunk(g, 0, [0; 32])],
+            &mut world.env,
+            &world.catalog,
+            &mut world.rng,
+        )
+        .unwrap();
     world.rng = SplitMix64::new(7);
     world.run_announcement_timers();
     assert!(world.drain(1).is_empty());
@@ -3713,14 +3755,10 @@ fn woof_announces_rebuilt_chunks_only_after_they_can_be_served() {
     };
     assert_eq!(haves(&mut world), [Have::offer(g, Bitmap::singleton(0))]);
 
-    world.node.on_decoded(
-        g,
-        Some(vec![]),
-        &rebuilt,
-        &mut world.env,
-        &mut world.catalog,
-        &mut world.rng,
-    );
+    world
+        .node
+        .on_decoded(g, Some(vec![]), &rebuilt, &mut world.env, &mut world.catalog, &mut world.rng)
+        .unwrap();
     assert!(haves(&mut world).is_empty());
     world.env.now += 0.050;
     world.run_announcement_timers();
@@ -3761,13 +3799,16 @@ fn woof_pushes_and_pulls_with_its_preset_limits() {
     };
     assert!(offer(&mut world, 1).is_empty());
     world.env.now = first_seen + 0.049;
-    world.node.on_groups_authenticated(
-        &[g],
-        &mut world.env,
-        &mut world.catalog,
-        &mut world.rng,
-        &mut world.store,
-    );
+    world
+        .node
+        .on_groups_authenticated(
+            &[g],
+            &mut world.env,
+            &mut world.catalog,
+            &mut world.rng,
+            &mut world.store,
+        )
+        .unwrap();
     assert!(asked(&world.drain(1)).is_empty());
     assert!(offer(&mut world, 2).is_empty());
     world.env.now = first_seen + 0.051;
@@ -3816,14 +3857,17 @@ fn pull_only_woof_serves_the_first_request_without_a_push() {
 
     let g = group(1);
     let shards = [chunk(g, 0, [0; 32]), chunk(g, 1, [0; 32])];
-    source.node.publish(
-        g,
-        Shape { n: 2, k: 2 },
-        &shards,
-        &mut source.env,
-        &source.catalog,
-        &mut source.rng,
-    );
+    source
+        .node
+        .publish(
+            g,
+            Shape { n: 2, k: 2 },
+            &shards,
+            &mut source.env,
+            &source.catalog,
+            &mut source.rng,
+        )
+        .unwrap();
     source.run_announcement_timers();
     let mut offered = Bitmap::new();
     for entry in source.drain(1) {
@@ -3863,7 +3907,7 @@ fn a_coded_source_as_eip_8529_recommends_pushes_k_to_its_one_peer() {
         let g = group(1);
         let shards: Vec<Chunk> = (0..8).map(|i| chunk(g, i, [0; 32])).collect();
         let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-        world.node.publish(g, Shape { n: 8, k: 4 }, &shards, env, catalog, rng);
+        world.node.publish(g, Shape { n: 8, k: 4 }, &shards, env, catalog, rng).unwrap();
         world.drain(1).iter().filter(|e| e.chunk.is_some()).count()
     };
     assert_eq!(TypeParams::woof(16_384).push.fan_in, 1);
@@ -3885,7 +3929,7 @@ fn a_chunk_is_written_to_a_peer_once_by_a_type_that_sends_once() {
         let g = group(1);
         let shards: Vec<Chunk> = (0..8).map(|i| chunk(g, i, [0; 32])).collect();
         let (env, catalog, rng) = (&mut world.env, &world.catalog, &mut world.rng);
-        world.node.publish(g, Shape { n: 8, k: 8 }, &shards, env, catalog, rng);
+        world.node.publish(g, Shape { n: 8, k: 8 }, &shards, env, catalog, rng).unwrap();
         let mut sent = Vec::new();
         if !ask_first {
             sent.extend(world.drain(1));
@@ -3931,14 +3975,17 @@ fn live_link_changes_affect_each_types_push_policy() {
 
     let publish_and_count = |world: &mut World, group| {
         let shard = chunk(group, 0, [0; 32]);
-        world.node.publish(
-            group,
-            Shape { n: 1, k: 1 },
-            &[shard],
-            &mut world.env,
-            &world.catalog,
-            &mut world.rng,
-        );
+        world
+            .node
+            .publish(
+                group,
+                Shape { n: 1, k: 1 },
+                &[shard],
+                &mut world.env,
+                &world.catalog,
+                &mut world.rng,
+            )
+            .unwrap();
         (1..=4)
             .map(|peer| world.drain(peer).iter().filter(|entry| entry.chunk.is_some()).count())
             .sum::<usize>()
@@ -3959,14 +4006,10 @@ fn offer_filter_uses_link_status_at_write() {
     let mut world = World::new(Catalog::of(4, 2, params), 2, InterestKind::All);
     let g = group(1);
     let shards: Vec<_> = (0..4).map(|i| chunk(g, i, [0; 32])).collect();
-    world.node.publish(
-        g,
-        Shape { n: 4, k: 2 },
-        &shards,
-        &mut world.env,
-        &world.catalog,
-        &mut world.rng,
-    );
+    world
+        .node
+        .publish(g, Shape { n: 4, k: 2 }, &shards, &mut world.env, &world.catalog, &mut world.rng)
+        .unwrap();
     world.node.set_link_slow(1, true);
 
     let offered = |world: &mut World, peer| {
@@ -4143,27 +4186,33 @@ fn woof_push_and_pull_only_policies_coexist_on_one_node() {
     // pull-only WOOF pushes none and offers to all 4 peers.
     let (g_push, g_pull) = (group(1), group2(1));
     let push_shard = [chunk(g_push, 0, [0; 32])];
-    world.node.publish(
-        g_push,
-        Shape { n: 1, k: 1 },
-        &push_shard,
-        &mut world.env,
-        &world.catalog,
-        &mut world.rng,
-    );
+    world
+        .node
+        .publish(
+            g_push,
+            Shape { n: 1, k: 1 },
+            &push_shard,
+            &mut world.env,
+            &world.catalog,
+            &mut world.rng,
+        )
+        .unwrap();
     let push_pub: usize =
         (1..=4).map(|p| world.drain(p).iter().filter(|e| e.chunk.is_some()).count()).sum();
     assert_eq!(push_pub, 2);
 
     let pull_shard = [chunk(g_pull, 0, [0; 32])];
-    world.node.publish(
-        g_pull,
-        Shape { n: 1, k: 1 },
-        &pull_shard,
-        &mut world.env,
-        &world.catalog,
-        &mut world.rng,
-    );
+    world
+        .node
+        .publish(
+            g_pull,
+            Shape { n: 1, k: 1 },
+            &pull_shard,
+            &mut world.env,
+            &world.catalog,
+            &mut world.rng,
+        )
+        .unwrap();
     world.run_announcement_timers();
     for peer in 1..=4 {
         let sent = world.drain(peer);
@@ -4195,7 +4244,7 @@ fn woof_push_and_pull_only_policies_coexist_on_one_node() {
         world.drain(peer);
     }
     let (env, catalog, rng) = (&mut world.env, &mut world.catalog, &mut world.rng);
-    world.node.decode_group(r_push, env, catalog, rng);
+    world.node.decode_group(r_push, env, catalog, rng).unwrap();
     let rebuilt_push: usize = (1..=4)
         .map(|p| {
             world.drain(p).iter().filter(|e| e.chunk.as_ref().is_some_and(|c| c.index == 2)).count()
@@ -4208,7 +4257,7 @@ fn woof_push_and_pull_only_policies_coexist_on_one_node() {
         world.drain(peer);
     }
     let (env, catalog, rng) = (&mut world.env, &mut world.catalog, &mut world.rng);
-    world.node.decode_group(r_pull, env, catalog, rng);
+    world.node.decode_group(r_pull, env, catalog, rng).unwrap();
     for peer in 1..=4 {
         assert!(world.drain(peer).iter().all(|e| e.chunk.is_none()));
     }

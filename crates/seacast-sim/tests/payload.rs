@@ -145,14 +145,9 @@ impl World {
     }
 
     fn rpc(&mut self, rpc: Rpc<Vec<u8>>) {
-        self.node.on_frame(
-            1,
-            rpc,
-            &mut self.env,
-            &mut self.catalog,
-            &mut self.rng,
-            &mut self.store,
-        );
+        self.node
+            .on_frame(1, rpc, &mut self.env, &mut self.catalog, &mut self.rng, &mut self.store)
+            .unwrap();
     }
 
     fn chunk(&mut self, chunk: Chunk) {
@@ -171,13 +166,15 @@ impl World {
             }
             root != ROOT
         });
-        self.node.on_groups_authenticated(
-            &groups,
-            &mut self.env,
-            &mut self.catalog,
-            &mut self.rng,
-            &mut self.store,
-        );
+        self.node
+            .on_groups_authenticated(
+                &groups,
+                &mut self.env,
+                &mut self.catalog,
+                &mut self.rng,
+                &mut self.store,
+            )
+            .unwrap();
     }
 
     /// The host's side of level 1 and level 2: check each waiting chunk's
@@ -186,29 +183,33 @@ impl World {
         let mut verified = 0;
         while let Some((peer, mut chunk)) = self.node.pop_unverified() {
             let verdict = self.catalog.codec.check_proof(&mut chunk);
-            self.node.on_validated(
-                peer,
-                chunk,
-                verdict,
-                &mut self.env,
-                &mut self.catalog,
-                &mut self.rng,
-                &mut self.store,
-            );
+            self.node
+                .on_validated(
+                    peer,
+                    chunk,
+                    verdict,
+                    &mut self.env,
+                    &mut self.catalog,
+                    &mut self.rng,
+                    &mut self.store,
+                )
+                .unwrap();
             verified += 1;
         }
         // Level 2 away from the node: only the result goes back to it.
         for (group, shape, chunks) in std::mem::take(&mut self.env.to_decode) {
             let mut rebuilt = PreallocVec::with_capacity(shape.n as usize);
             let object = self.catalog.decode(&group, &chunks, &shape, &mut rebuilt);
-            self.node.on_decoded(
-                group,
-                object,
-                rebuilt.as_slice(),
-                &mut self.env,
-                &mut self.catalog,
-                &mut self.rng,
-            );
+            self.node
+                .on_decoded(
+                    group,
+                    object,
+                    rebuilt.as_slice(),
+                    &mut self.env,
+                    &mut self.catalog,
+                    &mut self.rng,
+                )
+                .unwrap();
         }
         verified
     }

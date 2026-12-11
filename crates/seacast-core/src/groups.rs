@@ -14,7 +14,48 @@ use crate::{
     },
 };
 
+/// The node could not retain a new entry in its chunk tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkTableFull;
+
+impl core::fmt::Display for ChunkTableFull {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SEACAST chunk table is full")
+    }
+}
+
+impl core::error::Error for ChunkTableFull {}
+
 impl<B: ChunkBuffer> SeacastNode<B> {
+    /// Checks that there is room for the group's chunk indices before
+    /// publication.
+    pub fn check_chunk_capacity(
+        &self,
+        group: GroupId,
+        indices: impl ExactSizeIterator<Item = u32>,
+    ) -> Result<(), ChunkTableFull> {
+        let chunk_room = self.chunks.capacity() - self.chunks.len();
+        let id_room = self.known_id.capacity() - self.known_id.len();
+        if indices.len() <= chunk_room.min(id_room) {
+            return Ok(());
+        }
+        let mut counted = Bitmap::EMPTY;
+        let (mut chunks, mut ids) = (0, 0);
+        for index in indices {
+            if counted.has(index) {
+                continue;
+            }
+            counted.set(index);
+            let key = (group, index);
+            chunks += usize::from(!self.chunks.contains_key(&key));
+            ids += usize::from(!self.known_id.contains_key(&key));
+            if chunks > chunk_room || ids > id_room {
+                return Err(ChunkTableFull);
+            }
+        }
+        Ok(())
+    }
+
     /// Publishes a group as its source (`seacast.md` §4.7 `publish`, `[c2,
     /// c13, P4]`) with zero heap allocation.
     pub fn publish<E, C, R>(
@@ -25,19 +66,21 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         env: &mut E,
         catalog: &C,
         rng: &mut R,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
         R: RngSource,
     {
         if self.expired(&group) {
-            return;
+            return Ok(());
         }
+        self.check_chunk_capacity(group, shards.iter().map(|chunk| chunk.index))?;
         let now = env.now();
         let t = group.type_id;
         let n = shape.n;
         if !self.groups.open(group, t) {
-            return;
+            return Ok(());
         }
         let deadline = shards.first().and_then(|f| catalog.deadline(&group, catalog.context(f)));
         let rec = self.groups.rec(group);
@@ -56,9 +99,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // A chunk a full table refuses is not claimed.
         let mut stored = Bitmap::new();
         for f in shards {
-            if !self.store_chunk(group, f.index, f.clone(), now) {
-                continue;
-            }
+            self.store_chunk(group, f.index, f.clone(), now)?;
             stored.set(f.index);
             self.seen_ids.insert(f.cached_id);
             self.put_gossip(f, catalog);
@@ -86,7 +127,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 });
             }
             self.offer_from_source(group, n, env, catalog, rng);
-            return;
+            return Ok(());
         }
         self.push_published(group, n, now, env, catalog, rng);
         // The pool's peers not chosen for a chunk are offered it at its
@@ -95,6 +136,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         {
             self.offer_from_source(group, n, env, catalog, rng);
         }
+        Ok(())
     }
 
     /// Handles an arriving chunk from `peer` (`seacast.md` §4.2 `on_chunk`,
@@ -107,7 +149,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         catalog: &mut C,
         rng: &mut R,
         deferred_store: &mut D,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
         R: RngSource,
@@ -115,7 +158,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     {
         // An index no bitmap can name belongs to no group this node can hold.
         if chunk.index as usize >= MAX_BITMAP_BITS {
-            return;
+            return Ok(());
         }
         let mid = chunk.cached_id;
         let known = self.seen_ids.contains(&mid) || self.pending_ids.contains(&mid);
@@ -140,13 +183,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     self.verifying_claimant.insert(mid, self.slots.stamp(peer));
                 }
             }
-            return;
+            return Ok(());
         }
         if self.expired(&chunk.group) {
-            return;
+            return Ok(());
         }
         let res = self.level1(&chunk, catalog);
-        self.route(peer, chunk, res, env, catalog, rng, deferred_store);
+        self.route(peer, chunk, res, env, catalog, rng, deferred_store)
     }
 
     /// What a chunk's head settles before its body is read: `false` if the
@@ -248,7 +291,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         catalog: &mut C,
         rng: &mut R,
         deferred_store: &mut D,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
         R: RngSource,
@@ -262,6 +306,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if !self.unverified.is_full() && self.verifying.insert(chunk.cached_id) {
             let _ = self.unverified.push_back((peer, chunk));
         }
+        Ok(())
     }
 
     /// Continues chunk processing once Level 1 validation returns
@@ -277,7 +322,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         catalog: &mut C,
         rng: &mut R,
         deferred_store: &mut D,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
         R: RngSource,
@@ -288,18 +334,18 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // Its connection closed meanwhile: the chunk is dropped unseen, as one that
         // never came. Another connection may have the peer id.
         let Some(peer) = self.slots.resolve(peer) else {
-            return;
+            return Ok(());
         };
         if self.expired(&chunk.group) {
-            return;
+            return Ok(());
         }
         if result == ValidationResult::Defer {
             self.defer(peer, chunk, env, catalog, deferred_store);
-            return;
+            return Ok(());
         }
         // A verdict is `Accept`, `Reject`, `Defer` or `Ignore`.
         if result == ValidationResult::Pending || result == ValidationResult::Ignore {
-            return;
+            return Ok(());
         }
         if result == ValidationResult::Reject {
             // An id leaves `seen_ids` with its group's record. Of a group with
@@ -309,25 +355,32 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.seen_ids.insert(chunk.cached_id);
             }
             env.penalise(peer, PenaltyReason::InvalidChunkLevel1);
-            return;
+            return Ok(());
         }
-        self.seen_ids.insert(chunk.cached_id);
         let projected = Self::projections(catalog, &chunk);
         // A second id for an index already received on an axis is only
         // acknowledged there (`fill`), not forwarded; one held only as rebuilt
         // is still forwarded (`seacast.md` §4.2).
         let mut new_axes: InlineVec<(GroupId, u32), MAX_PROJECTED> = InlineVec::new();
+        let mut result = Ok(());
         for &(g, i) in &projected {
-            if !self.groups.bits(&g, GroupBits::Received).is_some_and(|b| b.has(i)) {
-                let _ = new_axes.push((g, i));
+            let fresh = !self.groups.bits(&g, GroupBits::Received).is_some_and(|b| b.has(i));
+            match self.fill(g, i, &chunk, Some(peer), env, catalog) {
+                Ok(()) if fresh => {
+                    let _ = new_axes.push((g, i));
+                }
+                Ok(()) => {}
+                Err(error) => result = Err(error),
             }
         }
-        for &(g, i) in &projected {
-            self.fill(g, i, &chunk, Some(peer), env, catalog);
+        if result.is_ok() {
+            self.seen_ids.insert(chunk.cached_id);
         }
         if let Some(q) = claimant.and_then(|q| self.slots.resolve(q)) {
             for &(g, i) in &projected {
-                self.probe_answer(g, i, q);
+                if result.is_ok() || self.accepted(&g, i) {
+                    self.probe_answer(g, i, q);
+                }
             }
         }
         // A dropped or expired axis is not acted on (`seacast.md` §4.6).
@@ -353,6 +406,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         for (g, _) in projected {
             self.take_up_held(g, env, catalog);
         }
+        result
     }
 
     /// Fills `(group, index)` with a verified or rebuilt chunk
@@ -365,15 +419,16 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         sender: Option<PeerId>,
         env: &mut E,
         catalog: &C,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
         if self.expired(&group) {
-            return;
+            return Ok(());
         }
         if index as usize >= MAX_BITMAP_BITS {
-            return;
+            return Ok(());
         }
         if self.groups.get(&group).is_none_or(|r| r.t_of.is_none()) {
             self.open_group(group, chunk, env.now(), catalog);
@@ -383,7 +438,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if self.groups.get(&group).is_none_or(|r| r.t_of.is_none()) ||
             self.groups.get(&group).and_then(|r| r.state.as_ref()) == Some(&GroupState::Invalid)
         {
-            return;
+            return Ok(());
         }
         let already_held = self
             .groups
@@ -397,11 +452,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.ask_answered(Ask::new(group, index), p, env, catalog);
                 self.send_holding(p, group, env, catalog);
             }
-            return;
+            return Ok(());
         }
-        if !self.store_chunk(group, index, chunk.clone(), env.now()) {
-            return;
-        }
+        self.store_chunk(group, index, chunk.clone(), env.now())?;
         if sender.is_some() {
             self.groups.edit_bits(group, GroupBits::Received, |bits| bits.set(index));
         } else {
@@ -424,7 +477,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         self.groups.edit_bits(group, GroupBits::Mine, |mine| mine.set(index));
         if catalog.params(group.type_id).availability.paced_announcements() {
             self.schedule_announcement(group, env);
-            return;
+            return Ok(());
         }
         let scope = self.suppression_scope(&group, catalog);
         if claim {
@@ -433,6 +486,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if let Some(p) = sender.filter(|&p| !claim || !self.in_set(scope, p)) {
             self.send_holding(p, group, env, catalog);
         }
+        Ok(())
     }
 
     pub(crate) fn open_group<C>(
@@ -499,14 +553,14 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         index: u32,
         chunk: ChunkMsg<B>,
         now: Timestamp,
-    ) -> bool {
+    ) -> Result<(), ChunkTableFull> {
         // Admitted before any state changes: a chunk a full table refuses is
         // neither counted nor claimed.
         let key = (group, index);
         if self.chunks.is_full() && !self.chunks.contains_key(&key) ||
             self.known_id.is_full() && !self.known_id.contains_key(&key)
         {
-            return false;
+            return Err(ChunkTableFull);
         }
         self.known_id.insert(key, chunk.cached_id);
         let bytes = chunk.frame.len() as u32;
@@ -514,7 +568,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         let rec = self.groups.rec(group);
         rec.last_activity.replace(now);
         rec.chunk_bytes = rec.chunk_bytes.max(bytes);
-        true
+        Ok(())
     }
 
     /// Defers a chunk whose group the domain cannot tell of yet
@@ -601,12 +655,14 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         catalog: &mut C,
         rng: &mut R,
         deferred_store: &mut D,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
         R: RngSource,
         D: DeferredStore<B>,
     {
+        let mut result = Ok(());
         let (mut idx, mut left) = (0, self.pending.len());
         while left > 0 {
             left -= 1;
@@ -618,7 +674,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.pending_ids.remove(&f.cached_id);
             deferred_store.release(p, &f);
             let res = self.level1(&f, catalog);
-            self.route(p, f, res, env, catalog, rng, deferred_store);
+            result = result.and(self.route(p, f, res, env, catalog, rng, deferred_store));
         }
         self.release_ties(groups, env, catalog);
         for g in groups {
@@ -628,6 +684,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.retry_offer(a, env, catalog);
             }
         }
+        result
     }
 
     /// Releases the ties on `groups`: the senders of a group the domain commits
@@ -819,21 +876,23 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         env: &mut E,
         catalog: &mut C,
         rng: &mut R,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
         R: RngSource,
     {
         let Some(h) = self.decode_inputs(&group) else {
-            return;
+            return Ok(());
         };
         // Taken for the call: `on_decoded` borrows the node.
         let mut out =
             std::mem::replace(&mut self.decode_out_scratch, PreallocVec::with_capacity(0));
         out.clear();
         let decoded = catalog.decode(&group, &self.decode_in_scratch, &h, &mut out);
-        self.on_decoded(group, decoded, out.as_slice(), env, catalog, rng);
+        let result = self.on_decoded(group, decoded, out.as_slice(), env, catalog, rng);
         self.decode_out_scratch = out;
+        result
     }
 
     /// The result of a group's level 2 (`seacast.md` §4.6 `decode_group`,
@@ -850,21 +909,23 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         env: &mut E,
         catalog: &mut C,
         rng: &mut R,
-    ) where
+    ) -> Result<(), ChunkTableFull>
+    where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
         R: RngSource,
     {
         if self.expired(&group) {
-            return;
+            return Ok(());
         }
         let Some(h) = self.groups.get(&group).and_then(|r| r.hdr.as_ref()).cloned() else {
-            return;
+            return Ok(());
         };
         let Some(object) = decoded else {
             self.drop_group(group);
-            return;
+            return Ok(());
         };
+        let mut result = Ok(());
         let recv = self.groups.bits(&group, GroupBits::Received).unwrap_or(Bitmap::EMPTY);
         let mut new_indices: InlineVec<u32, MAX_BITMAP_BITS> = InlineVec::new();
         let mut filled_groups: InlineVec<GroupId, MAX_CHUNKS> = InlineVec::new();
@@ -874,7 +935,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // chunk of two groups keeps the index of its first (`R4`).
         for (ch, i) in rebuilt.iter().zip(0..h.n) {
             if !recv.has(i) {
-                if !self.store_chunk(group, i, ch.clone(), now) {
+                if let Err(error) = self.store_chunk(group, i, ch.clone(), now) {
+                    result = Err(error);
                     continue;
                 }
                 let _ = new_indices.push(i);
@@ -887,7 +949,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     if g2 == group {
                         continue;
                     }
-                    self.fill(g2, i2, ch, None, env, catalog);
+                    result = result.and(self.fill(g2, i2, ch, None, env, catalog));
                     filled_groups.insert_unique(g2);
                 }
             }
@@ -904,6 +966,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.check_completion(g2, env, catalog, rng);
         }
         env.deliver(group, object);
+        result
     }
 
     /// Drops a group when Level 2 or Level 3 validation fails

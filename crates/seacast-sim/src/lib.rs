@@ -997,7 +997,7 @@ pub fn run_simulation(cfg: SimConfig) -> SimReport {
             let hdr = group_headers[&g].clone();
             let shards: Vec<ChunkMsg<SimBlob>> = canonical_chunks[&g].values().cloned().collect();
             chunks_published += shards.len();
-            node1.publish(g, Shape { n: hdr.n, k: hdr.k }, &shards, &mut env, cat1, rng1);
+            node1.publish(g, Shape { n: hdr.n, k: hdr.k }, &shards, &mut env, cat1, rng1).unwrap();
         }
         for (delay, ev) in env.scheduled {
             schedule(&mut heap, delay, 1, SimAction::Timer(ev));
@@ -1091,7 +1091,7 @@ pub fn run_simulation(cfg: SimConfig) -> SimReport {
                 let node = nodes.get_mut(&nid).unwrap();
                 let cat = catalogs.get_mut(&nid).unwrap();
                 let rng = rngs.get_mut(&nid).unwrap();
-                node.decode_group(g, &mut env, cat, rng);
+                node.decode_group(g, &mut env, cat, rng).unwrap();
             }
             SimAction::WriterRun(peer) => {
                 loop {
@@ -1192,7 +1192,7 @@ pub fn run_simulation(cfg: SimConfig) -> SimReport {
                 let cat = catalogs.get_mut(&nid).unwrap();
                 let rng = rngs.get_mut(&nid).unwrap();
                 let def_store = deferred_stores.get_mut(&nid).unwrap();
-                node.on_frame(from, rpc, &mut env, cat, rng, def_store);
+                node.on_frame(from, rpc, &mut env, cat, rng, def_store).unwrap();
 
                 // Record completion timestamps when `stop_pull[g]` becomes true
                 for (g, rec) in node.groups.iter() {

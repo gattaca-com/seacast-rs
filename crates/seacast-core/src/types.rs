@@ -727,7 +727,7 @@ pub struct CapacityConfig {
     pub max_pairs: usize,
     /// Of those, the pairs of groups with more than 128 indices.
     pub max_wide_pairs: usize,
-    /// Maximum stored chunks across all active groups (`4096`).
+    /// Entries in each of the stored-chunk and known-ID tables (`16384`).
     pub max_stored_chunks: usize,
     /// Keys of the relation tables (`(type, family, colour)` with a relation,
     /// GRAFTs unanswered, backoffs) = `4096`.
@@ -766,7 +766,7 @@ impl Default for CapacityConfig {
             max_wide_groups: 256,
             max_pairs: 64 * 256,
             max_wide_pairs: 64 * 16,
-            max_stored_chunks: 4096,
+            max_stored_chunks: 16 * 1024,
             max_relation_keys: 4096,
             max_asks: 4096,
             max_seen_ids: 8192,

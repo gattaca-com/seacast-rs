@@ -236,7 +236,10 @@ impl Host {
         let (node, env, catalog) = (&mut self.node, &mut self.env, &mut self.catalog);
         let (rng, store) = (&mut self.rng, &mut self.store);
         let mut sink = |rpc: Rpc<Vec<u8>>, offered: bool| {
-            node.on_frame_part(from, rpc, offered, env, catalog, rng, store)
+            let (offered, result) =
+                node.on_frame_part(from, rpc, offered, env, catalog, rng, store);
+            result.unwrap();
+            offered
         };
         let mut frame = Inbound::new();
         if wire.subscribe == Some(true) {
@@ -283,27 +286,31 @@ impl Host {
     fn run(&mut self) {
         while let Some((peer, chunk)) = self.node.pop_unverified() {
             let verdict = self.catalog.codec.check_proof(&chunk);
-            self.node.on_validated(
-                peer,
-                chunk,
-                verdict,
-                &mut self.env,
-                &mut self.catalog,
-                &mut self.rng,
-                &mut self.store,
-            );
+            self.node
+                .on_validated(
+                    peer,
+                    chunk,
+                    verdict,
+                    &mut self.env,
+                    &mut self.catalog,
+                    &mut self.rng,
+                    &mut self.store,
+                )
+                .unwrap();
         }
         for (group, shape, chunks) in std::mem::take(&mut self.env.to_decode) {
             let mut rebuilt = PreallocVec::with_capacity(shape.n as usize);
             let object = self.catalog.decode(&group, &chunks, &shape, &mut rebuilt);
-            self.node.on_decoded(
-                group,
-                object,
-                rebuilt.as_slice(),
-                &mut self.env,
-                &mut self.catalog,
-                &mut self.rng,
-            );
+            self.node
+                .on_decoded(
+                    group,
+                    object,
+                    rebuilt.as_slice(),
+                    &mut self.env,
+                    &mut self.catalog,
+                    &mut self.rng,
+                )
+                .unwrap();
         }
     }
 
@@ -318,13 +325,15 @@ impl Host {
             }
             root != ROOT
         });
-        self.node.on_groups_authenticated(
-            &groups,
-            &mut self.env,
-            &mut self.catalog,
-            &mut self.rng,
-            &mut self.store,
-        );
+        self.node
+            .on_groups_authenticated(
+                &groups,
+                &mut self.env,
+                &mut self.catalog,
+                &mut self.rng,
+                &mut self.store,
+            )
+            .unwrap();
         self.run();
     }
 
@@ -336,14 +345,9 @@ impl Host {
         self.install(&descriptor);
         let chunks = self.catalog.codec.build_chunks(&context(), &descriptor, &shards);
         let shape = Shape { n: descriptor.n(), k: descriptor.k() };
-        self.node.publish(
-            chunks[0].group,
-            shape,
-            &chunks,
-            &mut self.env,
-            &self.catalog,
-            &mut self.rng,
-        );
+        self.node
+            .publish(chunks[0].group, shape, &chunks, &mut self.env, &self.catalog, &mut self.rng)
+            .unwrap();
         (descriptor, chunks)
     }
 }

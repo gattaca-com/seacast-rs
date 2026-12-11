@@ -420,6 +420,8 @@ A group's state lives `GROUP_TTL` after its last chunk or its completion. The do
 
 All tables are sized once, in `SeacastNode::new`, from `CapacityConfig`, and nothing allocates afterwards; a test in `crates/seacast-core/src/lib.rs` counts allocations to check it. Maps are fixed-capacity `FxHashMap`s.
 
+`max_stored_chunks` sizes both the stored-chunk and known-ID tables and defaults to 16,384 entries in each. The node returns `ChunkTableFull` when either table refuses a new chunk. Publication checks room before admitting the group. A refused incoming chunk stays eligible for retry. Frame control messages still run; `on_frame_part` returns the next-part offer flag alongside the chunk result. A decode can deliver its object and report a capacity error for a rebuilt chunk that could not be retained.
+
 A full table refuses a new key instead of failing, and state a peer can make the node keep is admitted against a limit first:
 
 - groups without a header that a peer names: `max_pending_groups` per peer in HAVEs and offers, each place until the group has a header, or about `GROUP_TTL` after the peer last named it, and as many again in WANTs, each WANT place for `GROUP_TTL` from the group's first naming;
