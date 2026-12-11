@@ -3564,11 +3564,50 @@ fn a_type_has_its_own_ask_window() {
     assert!(asked_again(1.0, 1.1));
 }
 
+/// A type's `ask_per_byte` stretches the ask window by the bytes of a chunk
+/// held of the group, and by `ask_bytes` while none is held.
+#[test]
+fn the_ask_window_follows_the_bytes_of_a_chunk_held() {
+    let asked_again = |held: bool, after: f64| {
+        let params = TypeParams::woof_pull_only(16_384);
+        let mut world = World::new(Catalog::of(64, 64, params), 2, InterestKind::All);
+        for peer in 1..=2 {
+            let (env, catalog) = (&mut world.env, &world.catalog);
+            assert!(world.node.relation_added(peer, TYPE, 0, 0, env, catalog));
+        }
+        let g = group(1);
+        if held {
+            world.rpc(1, chunk_rpc(chunk(g, 0, [0; 32])));
+        }
+        for peer in 1..=2 {
+            world.drain(peer);
+            let mut rpc = Rpc::default();
+            let _ = rpc.haves.push(Have::offer(g, Bitmap::singleton(1)));
+            world.rpc(peer, rpc);
+        }
+        let only1 = Bitmap::singleton(1);
+        assert_eq!((asked(&world.drain(1)), asked(&world.drain(2))), (only1, Bitmap::new()));
+        world.env.now += after;
+        let retry = TimerEvent::RetryOffer(Ask { group: g, index: 1 });
+        let (env, catalog, rng, store) =
+            (&mut world.env, &mut world.catalog, &mut world.rng, &mut world.store);
+        world.node.on_timer(retry, env, catalog, rng, store);
+        asked(&world.drain(2)) == only1
+    };
+    // No chunk held: the window of the type's largest chunk.
+    assert!(!asked_again(false, 0.6));
+    assert!(asked_again(false, 0.8));
+    // A chunk of a few bytes held: little over the base window.
+    assert!(asked_again(true, 0.6));
+    assert!(!asked_again(true, 0.4));
+}
+
 #[test]
 fn woof_pushes_and_pulls_with_its_preset_limits() {
     let mut catalog = Catalog::new(64, 64);
     catalog.params = TypeParams::woof(16_384);
-    assert_eq!(catalog.params.pull.ask_window, 0.500 + 16e-6 * 16_384.0);
+    let pull = catalog.params.pull;
+    assert_eq!((pull.ask_window, pull.ask_per_byte, pull.ask_bytes), (0.500, 16e-6, 16_384));
     let mut world = World::new(catalog, 4, InterestKind::All);
     for peer in 1..=4 {
         let (env, catalog) = (&mut world.env, &world.catalog);

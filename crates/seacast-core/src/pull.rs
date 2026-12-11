@@ -270,7 +270,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         });
         let (groups, pairs, config) = (&mut self.groups, &mut self.pairs, &self.config);
         self.pull.asked_at.retain(|ask, &mut (at, peer)| {
-            let open = now - at < config.ask_window(catalog.params(ask.group.type_id));
+            let prm = catalog.params(ask.group.type_id);
+            let per_bytes = groups.ask_per_bytes(&ask.group, &prm.pull);
+            let open = now - at < config.ask_window(prm, per_bytes);
             if !open {
                 if let Some(rec) = groups.get_mut(&ask.group) {
                     rec.asks_open = rec.asks_open.saturating_sub(1);
@@ -986,7 +988,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     {
         let now = env.now();
         let prm = catalog.params(ask.group.type_id);
-        let (iwant_win, ask_limit) = (self.config.ask_window(prm), prm.pull.ask_limit);
+        let per_bytes = self.groups.ask_per_bytes(&ask.group, &prm.pull);
+        let (iwant_win, ask_limit) = (self.config.ask_window(prm, per_bytes), prm.pull.ask_limit);
         let last = self.pull.asked_at.get(&ask).copied();
         let known = match last {
             Some((at, _)) if now - at < iwant_win => return false,
@@ -1127,7 +1130,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.arm_offer_start(start_ask, known_at + start_delay, now, env);
             return;
         }
-        let (iwant_win, ask_limit) = (self.config.ask_window(prm), prm.pull.ask_limit);
+        let per_bytes = self.groups.ask_per_bytes(&ask.group, &prm.pull);
+        let (iwant_win, ask_limit) = (self.config.ask_window(prm, per_bytes), prm.pull.ask_limit);
         if let Some(&(at, _)) = self.pull.asked_at.get(&ask) {
             if now - at < iwant_win {
                 return;
@@ -1347,7 +1351,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         self.pull.last_resort_armed.insert(k);
         let factor = 1u64.checked_shl(done_len as u32).unwrap_or(u64::MAX);
         let t = ask.group.type_id;
-        let delay = catalog.params(t).pull.promise * (factor as f64);
+        let pull = &catalog.params(t).pull;
+        let delay = (pull.promise + self.groups.ask_per_bytes(&ask.group, pull)) * (factor as f64);
         env.schedule_after(delay, TimerEvent::AskParked(ask));
     }
 
@@ -1373,7 +1378,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         let now = env.now();
         let prm = catalog.params(ask.group.type_id);
-        let iwant_win = self.config.ask_window(prm);
+        let per_bytes = self.groups.ask_per_bytes(&ask.group, &prm.pull);
+        let iwant_win = self.config.ask_window(prm, per_bytes);
         if let Some(&(at, _)) = self.pull.asked_at.get(&ask) {
             if now - at < iwant_win {
                 return;

@@ -493,8 +493,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return false;
         }
         self.known_id.insert(key, chunk.cached_id);
+        let bytes = chunk.frame.len() as u32;
         self.chunks.insert(key, chunk);
-        self.groups.rec(group).last_activity.replace(now);
+        let rec = self.groups.rec(group);
+        rec.last_activity.replace(now);
+        rec.chunk_bytes = rec.chunk_bytes.max(bytes);
         true
     }
 

@@ -3,8 +3,8 @@ use crate::{
     collections::{InlineVec, PeerSets, PreallocDeque, PreallocMap, PreallocVec, word_bits},
     message::{ChunkMsg, Control, Join, QueueEntry, Queued},
     types::{
-        Ask, Colour, FamilyId, GroupId, GroupState, HaveEntry, NodeId, PeerId, PushEntry, Shape,
-        Timestamp, TypeId,
+        Ask, Colour, FamilyId, GroupId, GroupState, HaveEntry, NodeId, PeerId, PullParams,
+        PushEntry, Shape, Timestamp, TypeId,
     },
 };
 
@@ -458,6 +458,8 @@ pub struct Group {
     pub stop_pull: Option<bool>,
     /// The indices asked for whose ask is on record (`asked_at`).
     pub asks_open: u16,
+    /// The largest frame stored of the group, in bytes: 0 while none is.
+    pub chunk_bytes: u32,
     /// Whether a holding of this group has gone out with `claim_all`: any index
     /// may then be asked for.
     pub claimed_all: bool,
@@ -562,6 +564,20 @@ impl Groups {
         let mut bits = self.bits(&group, field).unwrap_or_default();
         edit(&mut bits);
         self.put_bits(group, field, bits);
+    }
+
+    /// Seconds `pull` adds to the ask window and the promise of `group` for
+    /// the bytes of its chunk (`PullParams::ask_per_byte`).
+    #[inline]
+    pub fn ask_per_bytes(&self, group: &GroupId, pull: &PullParams) -> f64 {
+        if pull.ask_per_byte == 0.0 {
+            return 0.0;
+        }
+        let bytes = match self.get(group).map_or(0, |rec| rec.chunk_bytes as usize) {
+            0 => pull.ask_bytes,
+            held => held.min(pull.ask_bytes),
+        };
+        pull.ask_per_byte * bytes as f64
     }
 
     #[inline]

@@ -464,6 +464,14 @@ pub struct PullParams {
     /// Base ask window in seconds (`IWANT_WINDOW = 0.200s`, `[c5]`), which a
     /// node of low uplink stretches (`NodeConfig::ask_window`).
     pub ask_window: f64,
+    /// Seconds added to `ask_window` and to `promise` for each byte of a chunk
+    /// of the ask's group (`REQUEST_TIMEOUT_PER_BYTE` of EIP-8529): of the
+    /// largest frame held of the group, at most `ask_bytes`, and of
+    /// `ask_bytes` while the node holds none. Not in the specification.
+    pub ask_per_byte: f64,
+    /// The type's largest chunk in bytes, which `ask_per_byte` counts for a
+    /// group no chunk of which is held.
+    pub ask_bytes: usize,
     /// Retry slack added to `IWANT_WINDOW` (`RETRY_SLACK = 0.005s`, `[c5]`).
     pub retry_slack: f64,
     /// Seconds a sampler waits for a standing `Want` before retrying another
@@ -534,6 +542,8 @@ impl Default for PullParams {
             serve_limit: usize::MAX,
             ask_limit: usize::MAX,
             ask_window: 0.200,
+            ask_per_byte: 0.0,
+            ask_bytes: 0,
             retry_slack: 0.005,
             sample_retry: 2.0,
             sample_retry2: 0.5,
@@ -820,15 +830,14 @@ impl TypeParams {
     /// use `PUSH_PEERS = 2`. Pull asks rarest-first, requests one index per
     /// peer and group (`MAX_REQUESTS_PER_PEER = 1`), and takes up another as a
     /// chunk comes. It asks another peer after
-    /// `REQUEST_TIMEOUT` and `REQUEST_TIMEOUT_PER_BYTE` for each of
-    /// `chunk_bytes`, the type's largest chunk, and briefly parks the peer
-    /// that did not answer. It can ask while authentication is pending. A
-    /// chunk asked for is served at once, and
-    /// a chunk is written to a peer once, pushed or served (`send_once`). What
-    /// the EIP leaves to the node is the default's, and the type's index
-    /// and group counts stay the host's to set.
+    /// `REQUEST_TIMEOUT` and `REQUEST_TIMEOUT_PER_BYTE` for each byte of a
+    /// chunk of the group, or of `chunk_bytes`, the type's largest chunk,
+    /// while it holds none, and briefly parks the peer that did not answer. It
+    /// can ask while authentication is pending. A chunk asked for is served
+    /// at once, and a chunk is written to a peer once, pushed or served
+    /// (`send_once`). What the EIP leaves to the node is the default's, and
+    /// the type's index and group counts stay the host's to set.
     pub fn woof(chunk_bytes: usize) -> Self {
-        let ask_window = 0.500 + 16e-6 * chunk_bytes as f64;
         // Pin WOOF's rules explicitly so defaults in `seacast()` cannot drift it.
         let mut params = Self::seacast();
         params.relations.host_relations = true;
@@ -847,10 +856,12 @@ impl TypeParams {
         params.pull.request_before_authentication = true;
         params.pull.serve_limit = usize::MAX;
         params.pull.ask_limit = 1;
-        params.pull.ask_window = ask_window;
+        params.pull.ask_window = 0.500;
+        params.pull.ask_per_byte = 16e-6;
+        params.pull.ask_bytes = chunk_bytes;
         params.pull.refill_asks = true;
         params.pull.rarest_asks = true;
-        params.pull.promise = ask_window;
+        params.pull.promise = params.pull.ask_window;
         params.pull.park_ttl = 0.100;
         params.pull.gossip_retransmission = 1;
         params.pull.max_ihave_messages = usize::MAX;
@@ -935,10 +946,11 @@ impl NodeConfig {
     }
 
     /// Effective ask window of a type in seconds (`IWANT_WINDOW *
-    /// ask_scale()`, `seacast.md` §4.13).
+    /// ask_scale()`, `seacast.md` §4.13). `per_bytes`: what the type adds
+    /// for the bytes of a chunk of the group (`Groups::ask_per_bytes`).
     #[inline]
-    pub fn ask_window(&self, prm: &TypeParams) -> f64 {
-        prm.pull.ask_window * self.ask_scale()
+    pub fn ask_window(&self, prm: &TypeParams, per_bytes: f64) -> f64 {
+        (prm.pull.ask_window + per_bytes) * self.ask_scale()
     }
 
     /// Node-wide congestion window in slots (`W` in `seacast-lite.md` §7.1

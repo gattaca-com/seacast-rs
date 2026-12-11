@@ -91,7 +91,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return Bitmap::EMPTY;
         }
         let t = g.type_id;
-        let promise = catalog.params(t).pull.promise;
+        let pull = &catalog.params(t).pull;
+        let promise = pull.promise + self.groups.ask_per_bytes(&g, pull);
         let at_bits = env.now().to_bits();
         let mut asked = Bitmap::new();
         // Our probe of the group, settled while queued, is not written (§4.6).
