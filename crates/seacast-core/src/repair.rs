@@ -443,9 +443,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
         self.groups.rec(group).state.replace(GroupState::Decoding);
         self.groups.put_bits(group, GroupBits::Mine, Bitmap::all_bits(h.n));
-        self.for_each(self.suppression_scope(&group, catalog), |node, q| {
-            node.send_have(q, group, env, catalog);
-        });
+        if !catalog.params(t).availability.paced_announcements() {
+            self.for_each(self.suppression_scope(&group, catalog), |node, q| {
+                node.send_holding(q, group, env, catalog);
+            });
+        }
         self.start_decode(group, env);
     }
 
@@ -615,6 +617,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             let prm2 = catalog.params(t2);
             let repair_budget = prm2.push.repair_budget;
             let eager = self.pushes(&g2, env.now(), catalog);
+            if !eager && prm2.availability.paced_announcements() {
+                continue;
+            }
 
             if repair_budget && eager {
                 self.push_rebuilt_as_source(group, g2, t2, &items, env, catalog, rng);
@@ -659,7 +664,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     let entry = Queued::Chunk { group, index: src_i, solicited: false };
                     if self.enqueue(q, entry, false, env) {
                         self.note_push(q, g2, i2, env.now(), catalog);
-                    } else {
+                    } else if !prm2.availability.paced_announcements() {
                         self.owe(q, g2, Bitmap::singleton(i2), env);
                     }
                 }
@@ -722,7 +727,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 pushed += 1;
                 if self.enqueue(q, entry, false, env) {
                     self.note_push(q, g2, i2, env.now(), catalog);
-                } else {
+                } else if !catalog.params(t2).availability.paced_announcements() {
                     self.owe(q, g2, Bitmap::singleton(i2), env);
                 }
             }

@@ -467,6 +467,10 @@ pub struct Group {
     /// When the first chunk of the group was stored (`PushParams::push_phase`).
     pub first_chunk: Option<Timestamp>,
     pub last_activity: Option<Timestamp>,
+    /// Next allowed announcement tick and expiry of the current batch.
+    pub(crate) announce_at: Timestamp,
+    pub(crate) announce_armed: bool,
+    pub(crate) announce_cursor: Option<PeerId>,
     // Claims, deferral, probe and repair sampling (`seacast.md` §3, §4.6)
     pub reconsider_at: Option<u64>,
     pub deferred: Option<bool>,
@@ -1156,6 +1160,21 @@ impl Pairs {
         }
         let existing = self.bits(&key, PairBits::OfferedTo).unwrap_or(Bitmap::EMPTY);
         self.put(key, PairBits::OfferedTo, &(existing | bits));
+    }
+
+    /// Records an announcement only if the entire cumulative bitmap fits.
+    pub(crate) fn record_announcement(&mut self, key: PairKey, bits: &Bitmap) -> bool {
+        if self.free.is_empty() &&
+            bits.raw().1[NARROW_WORDS..].iter().any(|&word| word != 0) &&
+            self.recs.get(&key).is_none_or(|pair| pair.wide == NO_WIDE)
+        {
+            return false;
+        }
+        self.put(key, PairBits::OfferedTo, bits).is_some()
+    }
+
+    pub(crate) fn clear_offered_to(&mut self, key: &PairKey) {
+        self.clear_field(key, PairBits::OfferedTo);
     }
 
     /// Clears `want_p` for `(peer, group)`.

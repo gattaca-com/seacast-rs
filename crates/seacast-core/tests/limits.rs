@@ -380,6 +380,21 @@ impl World {
         );
     }
 
+    fn run_announcement_timers(&mut self) {
+        while let Some(index) = self.env.scheduled.iter().position(|&(at, event)| {
+            at <= self.env.now && matches!(event, TimerEvent::AnnounceTick { .. })
+        }) {
+            let (_, event) = self.env.scheduled.remove(index);
+            self.node.on_timer(
+                event,
+                &mut self.env,
+                &mut self.catalog,
+                &mut self.rng,
+                &mut self.store,
+            );
+        }
+    }
+
     /// Everything the writer to `peer` sends until its queue is empty.
     fn drain(&mut self, peer: PeerId) -> Vec<seacast_core::QueueEntry<Vec<u8>>> {
         let mut sent = Vec::new();
@@ -3603,6 +3618,113 @@ fn the_ask_window_follows_the_bytes_of_a_chunk_held() {
 }
 
 #[test]
+fn woof_announcements_revisit_peers_for_chunks_received_mid_sweep() {
+    for params in [TypeParams::woof(16_384), TypeParams::woof_pull_only(16_384)] {
+        let availability = params.availability;
+        assert_eq!(availability.announce_peers_per_tick, 4);
+        assert_eq!(availability.announce_interval, 0.050);
+        let mut world = World::new(Catalog::of(4, 4, params), 7, InterestKind::All);
+        let g = group(1);
+        let started = world.env.now;
+        let drain = |world: &mut World| {
+            let mut announced = Vec::new();
+            for peer in 1..=7 {
+                for entry in world.drain(peer) {
+                    announced.extend(entry.haves.iter().map(|h| (peer, h.bits)));
+                }
+            }
+            announced
+        };
+
+        world.rpc(7, chunk_rpc(chunk(g, 0, [0; 32])));
+        world.run_announcement_timers();
+        let only0 = Bitmap::singleton(0);
+        assert_eq!(drain(&mut world), [(1, only0), (2, only0), (3, only0), (4, only0)]);
+
+        let both = Bitmap::all_bits(2);
+        world.env.now = started + 0.025;
+        world.rpc(7, chunk_rpc(chunk(g, 1, [0; 32])));
+        let mut rpc = Rpc::default();
+        let _ = rpc.haves.push(Have::holding(g, both, false, false));
+        world.rpc(5, rpc);
+        world.run_announcement_timers();
+        assert!(drain(&mut world).is_empty());
+
+        world.env.now = started + 0.050;
+        world.run_announcement_timers();
+        assert_eq!(drain(&mut world), [(1, both), (2, both), (3, both), (6, both)]);
+
+        world.env.now += 0.050;
+        world.run_announcement_timers();
+        assert_eq!(drain(&mut world), [(4, both)]);
+        world.env.now += 0.050;
+        world.run_announcement_timers();
+        assert!(drain(&mut world).is_empty());
+        assert!(
+            !world
+                .env
+                .scheduled
+                .iter()
+                .any(|(_, event)| matches!(event, TimerEvent::AnnounceTick { .. }))
+        );
+    }
+}
+
+#[test]
+fn a_delayed_writer_retries_an_expired_announcement_in_a_later_batch() {
+    let mut params = TypeParams::woof_pull_only(16_384);
+    params.availability.announce_peers_per_tick = 1;
+    let mut world = World::new(Catalog::of(1, 1, params), 2, InterestKind::All);
+    let g = group(1);
+    world.node.publish(
+        g,
+        Shape { n: 1, k: 1 },
+        &[chunk(g, 0, [0; 32])],
+        &mut world.env,
+        &world.catalog,
+        &mut world.rng,
+    );
+    world.run_announcement_timers();
+    assert!(world.drain(2).is_empty());
+
+    world.env.now += 0.050;
+    world.run_announcement_timers();
+    assert!(world.drain(1).is_empty());
+    assert_eq!(world.drain(2)[0].haves[0].bits, Bitmap::singleton(0));
+
+    world.env.now += 0.050;
+    world.run_announcement_timers();
+    assert_eq!(world.drain(1)[0].haves[0].bits, Bitmap::singleton(0));
+}
+
+#[test]
+fn woof_announces_rebuilt_chunks_only_after_they_can_be_served() {
+    let mut world = World::new(Catalog::of(4, 1, TypeParams::woof(16_384)), 2, InterestKind::All);
+    let g = group(1);
+    let rebuilt: Vec<_> = (0..4).map(|i| chunk(g, i, [0; 32])).collect();
+    world.rpc(2, chunk_rpc(rebuilt[0].clone()));
+    assert_eq!(world.node.groups.bits(&g, GroupBits::Mine), Some(Bitmap::all_bits(4)));
+    world.run_announcement_timers();
+    let haves = |world: &mut World| {
+        world.drain(1).into_iter().flat_map(|e| e.haves.into_iter()).collect::<Vec<_>>()
+    };
+    assert_eq!(haves(&mut world), [Have::offer(g, Bitmap::singleton(0))]);
+
+    world.node.on_decoded(
+        g,
+        Some(vec![]),
+        &rebuilt,
+        &mut world.env,
+        &mut world.catalog,
+        &mut world.rng,
+    );
+    assert!(haves(&mut world).is_empty());
+    world.env.now += 0.050;
+    world.run_announcement_timers();
+    assert_eq!(haves(&mut world), [Have::offer(g, Bitmap::all_bits(4))]);
+}
+
+#[test]
 fn woof_pushes_and_pulls_with_its_preset_limits() {
     let mut catalog = Catalog::new(64, 64);
     catalog.params = TypeParams::woof(16_384);
@@ -3617,6 +3739,7 @@ fn woof_pushes_and_pulls_with_its_preset_limits() {
     let g = group(1);
     let first_seen = world.env.now;
     world.rpc(1, chunk_rpc(chunk(g, 0, [0; 32])));
+    world.run_announcement_timers();
     let mut pushes = 0;
     for peer in 2..=4 {
         let sent = world.drain(peer);
@@ -3659,10 +3782,11 @@ fn woof_pushes_and_pulls_with_its_preset_limits() {
     world.env.now = first_seen + 0.251;
     let late = (1..64).find(|&i| !(first | second | next).has(i)).unwrap();
     world.rpc(1, chunk_rpc(chunk(g, late, [0; 32])));
+    world.run_announcement_timers();
     for peer in 2..=4 {
         let sent = world.drain(peer);
         assert!(sent.iter().all(|e| e.chunk.is_none()));
-        assert!(sent.iter().flat_map(|e| e.haves.iter()).any(|h| h.bits.has(late)));
+        assert_eq!(sent.iter().flat_map(|e| e.haves.iter()).any(|h| h.bits.has(late)), peer != 2);
     }
 
     // A chunk asked for twice by a peer is sent to it once.
@@ -3697,6 +3821,7 @@ fn pull_only_woof_serves_the_first_request_without_a_push() {
         &source.catalog,
         &mut source.rng,
     );
+    source.run_announcement_timers();
     let mut offered = Bitmap::new();
     for entry in source.drain(1) {
         assert!(entry.chunk.is_none());
@@ -4034,6 +4159,7 @@ fn woof_push_and_pull_only_policies_coexist_on_one_node() {
         &world.catalog,
         &mut world.rng,
     );
+    world.run_announcement_timers();
     for peer in 1..=4 {
         let sent = world.drain(peer);
         assert!(sent.iter().all(|e| e.chunk.is_none()));
@@ -4049,6 +4175,7 @@ fn woof_push_and_pull_only_policies_coexist_on_one_node() {
     assert_eq!(relay_push, 2);
 
     world.rpc(1, chunk_rpc(chunk(r_pull, 0, [0; 32])));
+    world.run_announcement_timers();
     world.drain(1);
     for peer in 2..=4 {
         let sent = world.drain(peer);
@@ -4373,6 +4500,7 @@ fn full_offers_sends_all_held_bits_unless_peer_has_full_group() {
     let mut woof = TypeParams::woof_pull_only(16_384);
     woof.availability.full_offers = true;
     woof.availability.announce_extra = seacast_core::AnnounceWidth::AllJoined;
+    woof.availability.announce_peers_per_tick = 0;
     let mut fwd = World::new(Catalog::of(4, 4, woof), 2, InterestKind::All);
     assert!(fwd.node.relation_added(1, TYPE, 0, 0, &mut fwd.env, &fwd.catalog));
     assert!(fwd.node.relation_added(2, TYPE, 0, 0, &mut fwd.env, &fwd.catalog));

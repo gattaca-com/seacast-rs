@@ -546,6 +546,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             TimerEvent::PaceTick => {
                 self.on_pace_tick(env, catalog);
             }
+            TimerEvent::AnnounceTick { group, at_bits } => {
+                self.on_announce_tick(group, at_bits, env, catalog);
+            }
             TimerEvent::Heartbeat => {
                 self.on_heartbeat(env, catalog, rng, deferred_store);
             }

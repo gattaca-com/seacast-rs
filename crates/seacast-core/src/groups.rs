@@ -1,7 +1,7 @@
 use crate::{
     bitmap::{Bitmap, MAX_BITMAP_BITS, MAX_CHUNKS},
     collections::{InlineVec, MAX_PROJECTED, PreallocVec},
-    message::ChunkMsg,
+    message::{ChunkMsg, Have},
     node::SeacastNode,
     state::GroupBits,
     traits::{
@@ -64,6 +64,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.put_gossip(f, catalog);
         }
         self.groups.put_bits(group, GroupBits::Mine, stored);
+        let paced = catalog.params(t).availability.paced_announcements();
+        if paced && !stored.is_empty() {
+            self.schedule_announcement(group, env);
+        }
         self.groups.rec(group).state.replace(GroupState::Complete);
         self.groups.rec(group).stop_pull.replace(true);
         // Standing WANTs that arrived ahead of publish are answered now (`seacast.md`
@@ -76,9 +80,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         // (`offer_at_publish`).
         if !self.eager(t, catalog) {
             self.groups.put_bits(group, GroupBits::Origin, Bitmap::all_bits(n));
-            self.for_each(self.suppression_scope(&group, catalog), |node, q| {
-                node.send_have(q, group, env, catalog);
-            });
+            if !paced {
+                self.for_each(self.suppression_scope(&group, catalog), |node, q| {
+                    node.send_holding(q, group, env, catalog);
+                });
+            }
             self.offer_from_source(group, n, env, catalog, rng);
             return;
         }
@@ -120,7 +126,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     self.probe_answer(g, i, peer);
                     self.ask_answered(Ask::new(g, i), peer, env, catalog);
                 }
-                self.send_have(peer, chunk.group, env, catalog);
+                self.send_holding(peer, chunk.group, env, catalog);
             } else if self.pending_ids.contains(&mid) {
                 self.tie(peer, &chunk, catalog);
             } else if self.verifying.contains(&mid) {
@@ -186,7 +192,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             {
                 return true;
             }
-            self.send_have(peer, *group, env, catalog);
+            self.send_holding(peer, *group, env, catalog);
             return false;
         }
         if self.tied_to_root(peer, ask) {
@@ -334,7 +340,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if acting.iter().any(|&(g, _)| catalog.duty_for(&g) == Duty::Forward) {
             self.forward(&chunk, peer, &acting, env, catalog, rng);
         }
-        for &(g, _) in &projected {
+        for &(g, i) in &projected {
+            // Learn what the sender already holds before a paced announcement.
+            if catalog.params(g.type_id).availability.paced_announcements() && self.accepted(&g, i)
+            {
+                let received = Have::holding(g, Bitmap::singleton(i), false, false);
+                self.record_holding(peer, received, env, catalog, rng);
+            }
             self.check_completion(g, env, catalog, rng);
         }
         // After the chunk is held and its group's pull has stopped, if it has.
@@ -383,7 +395,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             if let Some(p) = sender {
                 self.probe_answer(group, index, p);
                 self.ask_answered(Ask::new(group, index), p, env, catalog);
-                self.send_have(p, group, env, catalog);
+                self.send_holding(p, group, env, catalog);
             }
             return;
         }
@@ -410,12 +422,16 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
         let claim = !self.groups.bits(&group, GroupBits::Mine).is_some_and(|mine| mine.has(index));
         self.groups.edit_bits(group, GroupBits::Mine, |mine| mine.set(index));
+        if catalog.params(group.type_id).availability.paced_announcements() {
+            self.schedule_announcement(group, env);
+            return;
+        }
         let scope = self.suppression_scope(&group, catalog);
         if claim {
-            self.for_each(scope, |node, q| node.send_have(q, group, env, catalog));
+            self.for_each(scope, |node, q| node.send_holding(q, group, env, catalog));
         }
         if let Some(p) = sender.filter(|&p| !claim || !self.in_set(scope, p)) {
-            self.send_have(p, group, env, catalog);
+            self.send_holding(p, group, env, catalog);
         }
     }
 
@@ -725,9 +741,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 self.arm(group, known_at + later, env);
             }
         }
-        self.for_each(self.suppression_scope(&group, catalog), |node, q| {
-            node.send_have(q, group, env, catalog);
-        });
+        if !catalog.params(group.type_id).availability.paced_announcements() {
+            self.for_each(self.suppression_scope(&group, catalog), |node, q| {
+                node.send_holding(q, group, env, catalog);
+            });
+        }
         self.close_promises_of_group(&group);
         if self.groups.get(&group).and_then(|r| r.state.as_ref()) == Some(&GroupState::Decoding) {
             self.start_decode(group, env);
@@ -876,6 +894,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         self.groups.rec(group).state.replace(GroupState::Complete);
         self.groups.rec(group).last_activity.replace(now);
+        if !new_indices.is_empty() &&
+            catalog.params(group.type_id).availability.paced_announcements()
+        {
+            self.schedule_announcement(group, env);
+        }
         self.push_rebuilt(group, &new_indices, env, catalog, rng);
         for g2 in filled_groups {
             self.check_completion(g2, env, catalog, rng);

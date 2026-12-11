@@ -215,6 +215,7 @@ pub enum Control {
 #[derive(Debug, Clone, Copy)]
 pub enum Queued {
     Chunk { group: GroupId, index: u32, solicited: bool },
+    PacedHave { group: GroupId, until: u64 },
     Control(Control),
 }
 

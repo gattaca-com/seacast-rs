@@ -268,7 +268,9 @@ impl SendQueues {
     pub fn cancel_group(&mut self, group: &GroupId) {
         for q in self.queue.iter_mut() {
             q.normal.retain(|item| match item {
-                Queued::Chunk { group: of, .. } => of != group,
+                Queued::Chunk { group: of, .. } | Queued::PacedHave { group: of, .. } => {
+                    of != group
+                }
                 Queued::Control(Control::Have(h)) => !h.offer || &h.group != group,
                 Queued::Control(Control::Want(w)) => &w.group != group,
                 Queued::Control(_) => true,
@@ -454,7 +456,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             if self.sends.queue_owed_relations(peer, env) {
                 // A link counts once our JOIN is queued (§4.1 `links`).
                 for t in catalog.joined_types() {
+                    let watch_link = catalog.params(t).availability.paced_announcements() &&
+                        !self.is_linked(peer, t);
                     self.relink(peer, t);
+                    if watch_link && self.is_linked(peer, t) {
+                        self.schedule_link_announcements(t, env);
+                    }
                 }
             }
             if self.sends.has_owed_answers(peer) && self.sends.has_queue_room(peer) {
@@ -463,7 +470,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     self.sends.send(peer, entry, false, env);
                 }
             }
-            if let Some(urgent_entry) = self.take_head(peer, true) {
+            if let Some(urgent_entry) = self.take_head(peer, true, env, catalog) {
                 if let Some(out) = self.with_offers(peer, urgent_entry, catalog) {
                     return DispatchOutcome::Send(out);
                 }
@@ -500,7 +507,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                     (QueueEntry { first_of_group: first, ..entry }, need)
                 }
                 // `choose` names a control item only at the head.
-                _ => match self.take_head(peer, false) {
+                _ => match self.take_head(peer, false, env, catalog) {
                     Some(entry) => (entry, 0),
                     None => continue,
                 },
@@ -545,7 +552,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         if entry.is_empty() {
             return None;
         }
-        self.note_offers_written(peer, &entry);
+        self.note_offers_written(peer, &entry, catalog);
         Some(entry)
     }
 
@@ -655,7 +662,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             return if entry.is_empty() { None } else { Some(entry) };
         }
         for (g, bits) in owed_groups {
-            if catalog.params(g.type_id).availability.full_offers {
+            let availability = catalog.params(g.type_id).availability;
+            if availability.paced_announcements() {
+                continue;
+            }
+            if availability.full_offers {
                 if self.peer_has_group(peer, &g, catalog) {
                     continue;
                 }
@@ -682,7 +693,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
     /// The entry for the head of a lane of `peer`'s queue, taken off it: a
     /// chunk, or the run of control items there.
-    fn take_head(&mut self, peer: PeerId, urgent: bool) -> Option<QueueEntry<B>> {
+    fn take_head<E: RuntimeEnv<B>, C: ObjectCatalog<B>>(
+        &mut self,
+        peer: PeerId,
+        urgent: bool,
+        env: &E,
+        catalog: &C,
+    ) -> Option<QueueEntry<B>> {
         loop {
             let q = self.sends.queue.get_mut(peer)?;
             let item = if urgent {
@@ -717,6 +734,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 Queued::Chunk { group, index, solicited } => {
                     if let Some(chunk) = self.resolve_chunk(&group, index) {
                         return Some(QueueEntry::from_chunk(chunk, solicited));
+                    }
+                }
+                Queued::PacedHave { group, until } => {
+                    if let Some(have) = self.paced_have(peer, group, env.now(), until, catalog) {
+                        return Some(QueueEntry::from_have(have));
                     }
                 }
             }

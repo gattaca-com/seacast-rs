@@ -37,7 +37,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             slot.join_sent.insert(t, our);
             self.sends.send_relation(peer, Control::Join(our), env);
         }
+        let watch_link =
+            catalog.params(t).availability.paced_announcements() && !self.is_linked(peer, t);
         self.relink(peer, t);
+        if watch_link && self.is_linked(peer, t) {
+            self.schedule_link_announcements(t, env);
+        }
     }
 
     /// Computes what `peer` is to receive of `group`, as far as we know
@@ -431,6 +436,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
+        if catalog.params(t).availability.paced_announcements() {
+            self.schedule_link_announcements(t, env);
+            return;
+        }
         // Every open group of the type and family, in the order of their ids.
         let mut groups: InlineVec<GroupId, 512> = InlineVec::new();
         for (g, rec) in self.groups.iter() {

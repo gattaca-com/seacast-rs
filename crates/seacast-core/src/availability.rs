@@ -3,11 +3,11 @@ use crate::{
     collections::{InlineVec, PreallocDeque, PreallocVec},
     message::{ChunkMsg, Have, QueueEntry, Queued},
     node::SeacastNode,
-    state::{GossipHistory, GroupBits, MAX_GOSSIP_GROUPS, PeerSet},
+    state::{GossipHistory, Group, GroupBits, MAX_GOSSIP_GROUPS, PeerSet},
     traits::{ChunkBuffer, ObjectCatalog, RngSource, RuntimeEnv, TimerEvent},
     types::{
-        AnnounceWidth, AvailabilityParams, CapacityConfig, GenerationPeerId, GroupId, PeerId,
-        SourceOffers, Timestamp, TypeId,
+        AnnounceWidth, AvailabilityParams, CapacityConfig, GenerationPeerId, GroupId, GroupState,
+        PeerId, SourceOffers, Timestamp, TypeId,
     },
 };
 
@@ -59,13 +59,177 @@ fn gossip_width(prm: &AvailabilityParams, eligible: usize) -> usize {
 }
 
 impl<B: ChunkBuffer> SeacastNode<B> {
-    /// Sends a holding (`Have` with `offer = false`) on the urgent lane
-    /// (`send_have(p, g)`).
+    fn arm_announcement<E: RuntimeEnv<B>>(group: GroupId, rec: &mut Group, env: &mut E) {
+        if rec.announce_armed || rec.t_of.is_none() || rec.state == Some(GroupState::Invalid) {
+            return;
+        }
+        let now = env.now();
+        if rec.deadline.is_some_and(|at| at <= now) {
+            return;
+        }
+        rec.announce_at = rec.announce_at.max(now);
+        rec.announce_armed = true;
+        env.schedule_after(rec.announce_at - now, TimerEvent::AnnounceTick {
+            group,
+            at_bits: rec.announce_at.to_bits(),
+        });
+    }
+
+    pub(crate) fn schedule_announcement<E: RuntimeEnv<B>>(&mut self, group: GroupId, env: &mut E) {
+        if let Some(rec) = self.groups.get_mut(&group) {
+            Self::arm_announcement(group, rec, env);
+        }
+    }
+
+    pub(crate) fn schedule_link_announcements<E: RuntimeEnv<B>>(&mut self, t: TypeId, env: &mut E) {
+        for (&group, rec) in self.groups.iter_mut() {
+            if rec.t_of == Some(t) {
+                Self::arm_announcement(group, rec, env);
+            }
+        }
+    }
+
+    fn servable_bits(&self, group: &GroupId) -> Bitmap {
+        let bits = |field| self.groups.bits(group, field).unwrap_or(Bitmap::EMPTY);
+        if self.groups.has_bits(group, GroupBits::Origin) {
+            return bits(GroupBits::Mine);
+        }
+        bits(GroupBits::Received) | bits(GroupBits::Rebuilt)
+    }
+
+    fn pending_have<C: ObjectCatalog<B>>(
+        &self,
+        peer: PeerId,
+        group: GroupId,
+        servable: Bitmap,
+        catalog: &C,
+    ) -> Option<Have> {
+        let key = (peer, group);
+        let known = self.pairs.peer_has(&key).unwrap_or_default();
+        let told = self.pairs.offered_to(&key).unwrap_or(Bitmap::EMPTY);
+        let interested = servable & self.interest_of_peer(peer, &group, catalog);
+        let missing = interested.and_not(&known.bits);
+        if known.complete || missing.and_not(&told).is_empty() {
+            return None;
+        }
+        let bits =
+            if catalog.params(group.type_id).availability.full_offers { servable } else { missing };
+        Some(Have::offer(group, told | bits))
+    }
+
+    pub(crate) fn on_announce_tick<E: RuntimeEnv<B>, C: ObjectCatalog<B>>(
+        &mut self,
+        group: GroupId,
+        at_bits: u64,
+        env: &mut E,
+        catalog: &C,
+    ) {
+        let now = env.now();
+        let prm = catalog.params(group.type_id).availability;
+        let Some(rec) = self.groups.get_mut(&group) else { return };
+        if !rec.announce_armed || rec.announce_at.to_bits() != at_bits {
+            return;
+        }
+        rec.announce_armed = false;
+        if !prm.paced_announcements() ||
+            rec.state == Some(GroupState::Invalid) ||
+            rec.deadline.is_some_and(|at| at <= now)
+        {
+            return;
+        }
+        if now < rec.announce_at {
+            Self::arm_announcement(group, rec, env);
+            return;
+        }
+
+        let after = rec.announce_cursor;
+        let end = (now + prm.announce_interval).max(now.next_up());
+        let mut cursor = after;
+        let mut left = prm.announce_peers_per_tick;
+        let mut pending = false;
+        let servable = self.servable_bits(&group);
+        if servable.is_empty() {
+            return;
+        }
+        let links = self.links(group.type_id);
+        for wrapped in [false, true] {
+            self.walk(links, |node, peer| {
+                if wrapped != after.is_some_and(|last| peer <= last) ||
+                    node.pending_have(peer, group, servable, catalog).is_none()
+                {
+                    return true;
+                }
+                pending = true;
+                if node.enqueue(peer, Queued::PacedHave { group, until: end.to_bits() }, true, env)
+                {
+                    cursor = Some(peer);
+                    left -= 1;
+                }
+                left != 0
+            });
+            if left == 0 || after.is_none() {
+                break;
+            }
+        }
+        if pending {
+            let rec = self.groups.rec(group);
+            rec.announce_cursor = cursor;
+            rec.announce_at = end;
+            Self::arm_announcement(group, rec, env);
+        }
+    }
+
+    pub(crate) fn paced_have<C: ObjectCatalog<B>>(
+        &mut self,
+        peer: PeerId,
+        group: GroupId,
+        now: Timestamp,
+        until: u64,
+        catalog: &C,
+    ) -> Option<Have> {
+        if now >= f64::from_bits(until) ||
+            !self.is_linked(peer, group.type_id) ||
+            self.groups.get(&group).is_none_or(|rec| {
+                rec.announce_at.to_bits() != until ||
+                    rec.state == Some(GroupState::Invalid) ||
+                    rec.deadline.is_some_and(|at| at <= now)
+            })
+        {
+            return None;
+        }
+        let have = self.pending_have(peer, group, self.servable_bits(&group), catalog)?;
+        self.pairs.record_announcement((peer, group), &have.bits).then_some(have)
+    }
+
+    /// Sends a holding on the urgent lane (`send_have(p, g)`). For paced
+    /// announcements, makes the peer eligible again after a withheld write.
     pub fn send_have<E, C>(&mut self, peer: PeerId, group: GroupId, env: &mut E, catalog: &C)
     where
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
+        if catalog.params(group.type_id).availability.paced_announcements() {
+            // The host can ask to reissue a HAVE it held back after handoff.
+            self.pairs.clear_offered_to(&(peer, group));
+            self.schedule_announcement(group, env);
+            return;
+        }
+        self.send_holding(peer, group, env, catalog);
+    }
+
+    pub(crate) fn send_holding<E, C>(
+        &mut self,
+        peer: PeerId,
+        group: GroupId,
+        env: &mut E,
+        catalog: &C,
+    ) where
+        E: RuntimeEnv<B>,
+        C: ObjectCatalog<B>,
+    {
+        if catalog.params(group.type_id).availability.paced_announcements() {
+            return;
+        }
         let bits = self.have_bits(&group);
         let h = self.holding_of(group, bits, catalog);
         if h.claim_all {
@@ -155,7 +319,12 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
-        if catalog.params(group.type_id).availability.full_offers {
+        let availability = catalog.params(group.type_id).availability;
+        if availability.paced_announcements() {
+            self.schedule_announcement(group, env);
+            return;
+        }
+        if availability.full_offers {
             if self.peer_has_group(peer, &group, catalog) {
                 return;
             }
@@ -191,7 +360,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     {
         let t = group.type_id;
         let prm = catalog.params(t);
-        if prm.availability.announce_extra != AnnounceWidth::AllJoined {
+        if prm.availability.paced_announcements() ||
+            prm.availability.announce_extra != AnnounceWidth::AllJoined
+        {
             return;
         }
         let fam = catalog.family(&group);
@@ -263,6 +434,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         R: RngSource,
     {
         let t = group.type_id;
+        if catalog.params(t).availability.paced_announcements() {
+            return;
+        }
         let fam = catalog.family(&group);
         let m = catalog.params(t).relations.m.max(1) as u32;
         let pools = |node: &Self, p: PeerId| {
@@ -317,8 +491,11 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         orig.set(index);
         self.groups.put_bits(group, GroupBits::Origin, orig);
+        if catalog.params(group.type_id).availability.paced_announcements() {
+            return;
+        }
         self.for_each(self.suppression_scope(&group, catalog), |node, q| {
-            node.send_have(q, group, env, catalog);
+            node.send_holding(q, group, env, catalog);
         });
     }
 
@@ -330,7 +507,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         C: ObjectCatalog<B>,
     {
         let t = chunk.group.type_id;
-        if catalog.params(t).availability.announce_extra == AnnounceWidth::Sample &&
+        let availability = catalog.params(t).availability;
+        if !availability.paced_announcements() &&
+            availability.announce_extra == AnnounceWidth::Sample &&
             !self.dropped(&chunk.group)
         {
             self.availability.gossip_history.put(chunk);
@@ -359,10 +538,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         orig.set(index);
         self.groups.put_bits(group, GroupBits::Origin, orig);
-        self.for_each(self.suppression_scope(&group, catalog), |node, q| {
-            node.send_have(q, group, env, catalog);
-        });
         let t = group.type_id;
+        if catalog.params(t).availability.paced_announcements() {
+            return;
+        }
+        self.for_each(self.suppression_scope(&group, catalog), |node, q| {
+            node.send_holding(q, group, env, catalog);
+        });
         let fam = catalog.family(&group);
         let c = (index % catalog.params(t).relations.m.max(1) as u32) as u16;
         // `announce` leaves out a push that was made.
@@ -433,7 +615,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         }
         for h in entry.haves.as_mut_slice().iter_mut().filter(|h| h.offer) {
             let prm = catalog.params(h.group.type_id);
-            if !prm.availability.link_adaptive {
+            if !prm.availability.link_adaptive || prm.availability.paced_announcements() {
                 continue;
             }
             let Some(shape) = self.groups.get(&h.group).and_then(|rec| rec.hdr) else {
@@ -460,9 +642,14 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
     /// Records offers written to `peer` so answers to asks on them are exempt
     /// from `SERVE_BUDGET` (`seacast.md` §4.5 `offers_in`).
-    pub(crate) fn note_offers_written(&mut self, peer: PeerId, entry: &QueueEntry<B>) {
+    pub(crate) fn note_offers_written<C: ObjectCatalog<B>>(
+        &mut self,
+        peer: PeerId,
+        entry: &QueueEntry<B>,
+        catalog: &C,
+    ) {
         for h in entry.haves.iter() {
-            if h.offer {
+            if h.offer && !catalog.params(h.group.type_id).availability.paced_announcements() {
                 self.pairs.add_offered_to((peer, h.group), &h.bits);
             }
         }

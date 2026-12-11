@@ -62,7 +62,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
     {
         self.groups.put_bits(group, GroupBits::Origin, Bitmap::new());
 
-        let r = catalog.params(group.type_id).push.r;
+        let prm = catalog.params(group.type_id);
+        let r = prm.push.r;
+        let paced = prm.availability.paced_announcements();
         // A chunk's targets are at most its budget. A chunk the plan has no room for is
         // pushed to nobody, and so stays in what the relation peers are offered
         // below.
@@ -103,7 +105,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                         slot.mark = mark;
                         first
                     });
-                    if first {
+                    if first && !paced {
                         let bits =
                             self.groups.bits(&group, GroupBits::Origin).unwrap_or(Bitmap::EMPTY) |
                                 Bitmap::singleton(i);
@@ -151,6 +153,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 continue;
             }
             let t = g.type_id;
+            let paced = catalog.params(t).availability.paced_announcements();
             if catalog.duty_for(&g) != Duty::Forward {
                 continue;
             }
@@ -179,9 +182,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 let entry = Queued::Chunk { group: g, index: i, solicited: false };
                 if self.enqueue(q, entry, false, env) {
                     self.note_push(q, g, i, env.now(), catalog);
-                } else {
+                } else if !paced {
                     self.owe(q, g, Bitmap::singleton(i), env);
                 }
+            }
+            if paced {
+                self.peer_scratch = targets;
+                continue;
             }
             let full_offers = catalog.params(t).availability.full_offers;
             let offer_cand = |node: &Self, q: PeerId| {
@@ -434,7 +441,9 @@ impl<B: ChunkBuffer> SeacastNode<B> {
             self.push.plan_refused.insert((peer, group, index));
         }
         let pooled = source && self.in_set(self.source_pool(t, fam, c), peer);
-        if self.push_out.contains(&(peer, t, fam, c)) || pooled {
+        if !catalog.params(t).availability.paced_announcements() &&
+            (self.push_out.contains(&(peer, t, fam, c)) || pooled)
+        {
             self.owe(peer, group, Bitmap::singleton(index), env);
         }
     }

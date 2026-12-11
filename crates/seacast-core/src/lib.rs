@@ -128,11 +128,18 @@ mod tests {
         delivered_count: usize,
         last_delivered_group: Option<GroupId>,
         penalties: usize,
+        announce_tick: Option<TimerEvent>,
     }
 
     impl MockEnv {
         fn new() -> Self {
-            Self { now: 1.0, delivered_count: 0, last_delivered_group: None, penalties: 0 }
+            Self {
+                now: 1.0,
+                delivered_count: 0,
+                last_delivered_group: None,
+                penalties: 0,
+                announce_tick: None,
+            }
         }
     }
 
@@ -140,7 +147,11 @@ mod tests {
         fn now(&self) -> Timestamp {
             self.now
         }
-        fn schedule_after(&mut self, _delay: f64, _event: TimerEvent) {}
+        fn schedule_after(&mut self, _delay: f64, event: TimerEvent) {
+            if matches!(event, TimerEvent::AnnounceTick { .. }) {
+                self.announce_tick = Some(event);
+            }
+        }
         fn start_decode(&mut self, _group: GroupId, _job: crate::DecodeJob<'_, FixedChunkBuf>) {}
         fn deliver(&mut self, group: GroupId, _object: FixedChunkBuf) {
             self.delivered_count += 1;
@@ -326,10 +337,20 @@ mod tests {
         node.on_timer(TimerEvent::Heartbeat, &mut env, &mut catalog, &mut rng, &mut defer_store);
         node.on_timer(TimerEvent::PaceTick, &mut env, &mut catalog, &mut rng, &mut defer_store);
 
+        catalog.params.availability = TypeParams::woof(64).availability;
+        node.send_have(2, group, &mut env, &catalog);
+        let tick = env.announce_tick.take().expect("the paced announcement is armed");
+        node.on_timer(tick, &mut env, &mut catalog, &mut rng, &mut defer_store);
+        let mut announced = false;
+        while let DispatchOutcome::Send(entry) = node.next_to_send(2, &mut env, &catalog) {
+            announced |= entry.haves.iter().any(|have| have.offer && have.group == group);
+        }
+
         TRACK_ALLOCS.store(false, Ordering::SeqCst);
         let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
 
         assert_eq!(allocs, 0, "Expected zero heap allocations on protocol hot path, got {allocs}");
+        assert!(announced);
         assert_eq!(env.delivered_count, 1);
         assert_eq!(env.last_delivered_group, Some(group));
         assert_eq!(node.group_state(&group), Some(GroupState::Complete));

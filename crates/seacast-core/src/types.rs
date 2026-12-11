@@ -401,6 +401,11 @@ pub struct AvailabilityParams {
     /// as it is published, sampled when there are more. Heartbeat gossip and
     /// rebuilt chunks are not bounded by it. Not in the specification.
     pub offer_peers: usize,
+    /// Maximum peers admitted to a group's announcement batch. Zero disables
+    /// pacing.
+    pub announce_peers_per_tick: usize,
+    /// Minimum seconds between batches of a group's announcements.
+    pub announce_interval: f64,
     /// `[P4]`: Merge source holdings still waiting in the urgent queue
     /// (`MERGE_HOLDINGS`, §4.2).
     pub merge_holdings: bool,
@@ -432,6 +437,8 @@ impl Default for AvailabilityParams {
             announce_extra: AnnounceWidth::Sample,
             source_offers: SourceOffers::Ack,
             offer_peers: usize::MAX,
+            announce_peers_per_tick: 0,
+            announce_interval: 0.0,
             merge_holdings: false,
             slow_offer_pct: 50,
             have_ttl: 3,
@@ -440,6 +447,14 @@ impl Default for AvailabilityParams {
             full_offers: false,
             link_adaptive: false,
         }
+    }
+}
+
+impl AvailabilityParams {
+    pub(crate) fn paced_announcements(&self) -> bool {
+        self.announce_peers_per_tick != 0 &&
+            self.announce_interval.is_finite() &&
+            self.announce_interval > 0.0
     }
 }
 
@@ -826,7 +841,8 @@ impl TypeParams {
 
     /// WOOF dissemination with a 250 ms relay push phase and a 50 ms
     /// request delay. The host keeps the topic's relation. The source
-    /// announces its chunks at publish and source, relay and rebuilt pushes
+    /// starts its announcement sweep at publish and announces to at most
+    /// four peers per group every 50 ms. Source, relay and rebuilt pushes
     /// use `PUSH_PEERS = 2`. Pull asks rarest-first, requests one index per
     /// peer and group (`MAX_REQUESTS_PER_PEER = 1`), and takes up another as a
     /// chunk comes. It asks another peer after
@@ -852,6 +868,8 @@ impl TypeParams {
         params.availability.announce_extra = AnnounceWidth::AllJoined;
         params.availability.source_offers = SourceOffers::Publish;
         params.availability.full_offers = true;
+        params.availability.announce_peers_per_tick = 4;
+        params.availability.announce_interval = 0.050;
         params.pull.start_delay = 0.050;
         params.pull.request_before_authentication = true;
         params.pull.serve_limit = usize::MAX;
