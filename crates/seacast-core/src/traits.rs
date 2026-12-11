@@ -385,6 +385,13 @@ pub trait Domain {
         true
     }
 
+    /// Whether the domain is still waiting for a verdict on this group,
+    /// including one known only from offers. Rejected and ignored groups
+    /// return false. A type can request pending groups through its pull policy.
+    fn authentication_pending(&self, _group: &GroupId) -> bool {
+        false
+    }
+
     /// When a group of type `t` with this `context` leaves the domain's
     /// window, on the host's clock: its state and its deferred chunks go then
     /// at the latest, and its tombstone is kept until then. The domain
@@ -520,6 +527,12 @@ pub trait Policy {
 
 /// Everything the node asks of its host about object types: the three traits
 /// together.
-pub trait ObjectCatalog<B: ChunkBuffer>: TypeCodec<B> + Domain + Policy {}
+pub trait ObjectCatalog<B: ChunkBuffer>: TypeCodec<B> + Domain + Policy {
+    fn can_request(&self, group: &GroupId) -> bool {
+        self.authenticable(group) ||
+            (self.params(group.type_id).pull.request_before_authentication &&
+                self.authentication_pending(group))
+    }
+}
 
 impl<B: ChunkBuffer, T: TypeCodec<B> + Domain + Policy> ObjectCatalog<B> for T {}

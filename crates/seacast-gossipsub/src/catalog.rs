@@ -35,6 +35,12 @@ pub trait PayloadHost {
         true
     }
 
+    /// Whether the group's verdict is pending
+    /// (`Domain::authentication_pending`).
+    fn authentication_pending(&self, _group: &GroupId) -> bool {
+        false
+    }
+
     /// When `context`'s slot leaves the live window (`Domain::deadline`).
     fn deadline(&self, _group: &GroupId, _context: &[u8]) -> Option<Timestamp> {
         None
@@ -201,6 +207,10 @@ impl<Host: PayloadHost, C> Domain for TopicCatalogs<Host, C> {
         self.of(group.type_id).is_some_and(|of| of.authenticable(group))
     }
 
+    fn authentication_pending(&self, group: &GroupId) -> bool {
+        self.of(group.type_id).is_some_and(|of| of.authentication_pending(group))
+    }
+
     fn deadline(&self, group: &GroupId, context: &[u8]) -> Option<Timestamp> {
         self.of(group.type_id)?.deadline(group, context)
     }
@@ -286,6 +296,10 @@ impl<Host: PayloadHost, C> Domain for PayloadCatalog<Host, C> {
 
     fn authenticable(&self, group: &GroupId) -> bool {
         self.host.authenticable(group)
+    }
+
+    fn authentication_pending(&self, group: &GroupId) -> bool {
+        self.host.authentication_pending(group)
     }
 
     fn deadline(&self, group: &GroupId, context: &[u8]) -> Option<Timestamp> {

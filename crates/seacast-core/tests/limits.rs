@@ -99,8 +99,9 @@ struct Catalog {
     later: Option<f64>,
     /// A group every index also fills, as a cell fills its row and column.
     cross_group: Option<GroupId>,
-    /// No group can be authenticated yet: nothing is asked for.
+    /// The domain has not admitted the group.
     gated: bool,
+    authentication_pending: bool,
 }
 
 impl Catalog {
@@ -130,6 +131,7 @@ impl Catalog {
             later: None,
             cross_group: None,
             gated: false,
+            authentication_pending: false,
         }
     }
 }
@@ -205,6 +207,10 @@ impl Domain for Catalog {
 
     fn authenticable(&self, _group: &GroupId) -> bool {
         !self.gated
+    }
+
+    fn authentication_pending(&self, _group: &GroupId) -> bool {
+        self.authentication_pending
     }
 }
 
@@ -3813,6 +3819,8 @@ fn offer_filter_uses_link_status_at_write() {
 fn woof_start_delay_timer_asks_rarest_first() {
     let mut catalog = Catalog::new(4, 4);
     catalog.params = TypeParams::woof(16_384);
+    catalog.gated = true;
+    catalog.authentication_pending = true;
     let mut world = World::new(catalog, 2, InterestKind::All);
     for peer in 1..=2 {
         assert!(world.node.relation_added(peer, TYPE, 0, 0, &mut world.env, &world.catalog));
@@ -3851,6 +3859,49 @@ fn woof_start_delay_timer_asks_rarest_first() {
     assert_eq!(ask1, Bitmap::singleton(3));
     assert_eq!(ask2.popcount(), 1);
     assert!(!ask2.has(3));
+}
+
+#[test]
+fn woof_pull_only_parks_on_timeout_and_retries_only_while_allowed() {
+    let mut catalog = Catalog::of(4, 4, TypeParams::woof_pull_only(16_384));
+    catalog.gated = true;
+    catalog.authentication_pending = true;
+    let mut world = World::new(catalog, 2, InterestKind::All);
+    for peer in 1..=2 {
+        assert!(world.node.relation_added(peer, TYPE, 0, 0, &mut world.env, &world.catalog));
+        world.drain(peer);
+    }
+    let g = group(1);
+    let ask = Ask::new(g, 0);
+    let bits = Bitmap::singleton(0);
+    let mut offer = Rpc::default();
+    let _ = offer.haves.push(Have::offer(g, bits));
+    world.rpc(1, offer.clone());
+    assert_eq!(asked(&world.drain(1)), bits);
+    world.rpc(2, offer);
+    assert!(asked(&world.drain(2)).is_empty());
+
+    let (deadline, event) = world.env.scheduled.iter().copied()
+        .find(|(_, event)| matches!(event, TimerEvent::PromiseDue { ask: promised, peer: 1, .. } if *promised == ask))
+        .expect("the written request started a promise");
+    world.env.now = deadline;
+    world.node.on_timer(
+        event,
+        &mut world.env,
+        &mut world.catalog,
+        &mut world.rng,
+        &mut world.store,
+    );
+    assert!(world.node.parked(1, &g, deadline + 0.099));
+    assert!(!world.node.parked(1, &g, deadline + 0.101));
+
+    world.env.now = deadline + 0.010;
+    world.catalog.authentication_pending = false;
+    world.node.retry_offer(ask, &mut world.env, &world.catalog);
+    assert!(asked(&world.drain(2)).is_empty());
+    world.catalog.authentication_pending = true;
+    world.node.retry_offer(ask, &mut world.env, &world.catalog);
+    assert_eq!(asked(&world.drain(2)), bits);
 }
 
 #[test]

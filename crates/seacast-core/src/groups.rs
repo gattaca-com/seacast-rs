@@ -672,10 +672,10 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         E: RuntimeEnv<B>,
         C: ObjectCatalog<B>,
     {
-        let auth = catalog.authenticable(&group);
+        let can_request = catalog.can_request(&group);
         for i in bits.iter() {
             self.drop_offer(group, i, peer);
-            if auth {
+            if can_request {
                 self.retry_offer(Ask::new(group, i), env, catalog);
             }
         }

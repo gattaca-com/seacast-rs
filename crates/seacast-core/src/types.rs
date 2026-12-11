@@ -450,6 +450,8 @@ pub struct PullParams {
     /// Seconds from `known_at[g]` before asking against offers (`START_DELAY`,
     /// `[D8]`, `R7`).
     pub start_delay: f64,
+    /// Ask from offers while the domain is awaiting authentication.
+    pub request_before_authentication: bool,
     /// Maximum chunks served per peer and group (`SERVE_LIMIT`, `R6`).
     pub serve_limit: usize,
     /// Most indices of one group asked of one peer at a time. An ask counts
@@ -528,6 +530,7 @@ impl Default for PullParams {
     fn default() -> Self {
         Self {
             start_delay: 0.0,
+            request_before_authentication: false,
             serve_limit: usize::MAX,
             ask_limit: usize::MAX,
             ask_window: 0.200,
@@ -818,8 +821,9 @@ impl TypeParams {
     /// peer and group (`MAX_REQUESTS_PER_PEER = 1`), and takes up another as a
     /// chunk comes. It asks another peer after
     /// `REQUEST_TIMEOUT` and `REQUEST_TIMEOUT_PER_BYTE` for each of
-    /// `chunk_bytes`, the type's largest chunk; a peer that does not answer is
-    /// asked again like any other. A chunk asked for is served at once, and
+    /// `chunk_bytes`, the type's largest chunk, and briefly parks the peer
+    /// that did not answer. It can ask while authentication is pending. A
+    /// chunk asked for is served at once, and
     /// a chunk is written to a peer once, pushed or served (`send_once`). What
     /// the EIP leaves to the node is the default's, and the type's index
     /// and group counts stay the host's to set.
@@ -840,14 +844,14 @@ impl TypeParams {
         params.availability.source_offers = SourceOffers::Publish;
         params.availability.full_offers = true;
         params.pull.start_delay = 0.050;
+        params.pull.request_before_authentication = true;
         params.pull.serve_limit = usize::MAX;
         params.pull.ask_limit = 1;
         params.pull.ask_window = ask_window;
         params.pull.refill_asks = true;
         params.pull.rarest_asks = true;
-        // A peer that does not answer within the window is not parked.
         params.pull.promise = ask_window;
-        params.pull.park_ttl = 0.0;
+        params.pull.park_ttl = 0.100;
         params.pull.gossip_retransmission = 1;
         params.pull.max_ihave_messages = usize::MAX;
         params.pull.max_ihave_length = usize::MAX;

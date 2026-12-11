@@ -402,13 +402,13 @@ impl<B: ChunkBuffer> SeacastNode<B> {
 
         let mine = self.groups.bits(&g, GroupBits::Mine).unwrap_or(Bitmap::EMPTY);
         let wanted = (h.bits & interest).and_not(&mine);
-        let auth = catalog.authenticable(&g);
+        let can_request = catalog.can_request(&g);
 
         let mut candidates: InlineVec<Ask, MAX_BITMAP_BITS> = InlineVec::new();
         for i in wanted.iter() {
             let a = Ask::new(g, i);
             self.add_offer(a, peer, now);
-            if self.gated(a) || !auth {
+            if self.gated(a) || !can_request {
                 continue;
             }
             if self.tied_to_root(peer, a) {
@@ -1113,9 +1113,7 @@ impl<B: ChunkBuffer> SeacastNode<B> {
         {
             return;
         }
-        // Nothing is asked for before it can be authenticated (`seacast.md` §4.2):
-        // the offers wait in the ledger, and the gate's opening retries them.
-        if !catalog.authenticable(&ask.group) {
+        if !catalog.can_request(&ask.group) {
             return;
         }
         let now = env.now();
@@ -1368,7 +1366,8 @@ impl<B: ChunkBuffer> SeacastNode<B> {
                 .and_then(|r| r.stop_pull.as_ref())
                 .copied()
                 .unwrap_or(false) ||
-            self.expired(&ask.group)
+            self.expired(&ask.group) ||
+            !catalog.can_request(&ask.group)
         {
             return;
         }
